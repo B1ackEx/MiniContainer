@@ -26,7 +26,7 @@ flowchart TD
 ## Setup (Kali, x86_64)
 Needs g++ and busybox.
 ```bash
-mkdir -p rootfs/bin rootfs/proc
+mkdir -p rootfs/bin rootfs/proc rootfs/dev && touch rootfs/dev/null
 cp "$(command -v busybox)" rootfs/bin/busybox
 for t in sh ls ps cat echo hostname; do ln -sf busybox rootfs/bin/$t; done
 for f in $(ldd rootfs/bin/busybox | grep -o '/[^ ]*'); do mkdir -p rootfs$(dirname $f); cp $f rootfs$f; done
@@ -44,4 +44,3 @@ sudo ./minic sh
 - Shares the host network
 - One container at a time
 - No `ps` or `stop` commands yet
-- CPU and process limits are set but not yet tested
