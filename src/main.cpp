@@ -3,6 +3,7 @@
 #include <iostream>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sched.h>
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {                      // no command given
@@ -17,6 +18,14 @@ int main(int argc, char* argv[]) {
     }
 
     if (pid == 0) {                      // child
+                if (unshare(CLONE_NEWUTS) == -1) {
+            std::cerr << "unshare failed: " << std::strerror(errno) << "\n";
+            _exit(1);    // stop, or we might rename the real system
+        }
+        if (sethostname("minicontainer", 13) == -1) {
+            std::cerr << "sethostname failed: " << std::strerror(errno) << "\n";
+            _exit(1);
+        }
         execvp(argv[1], &argv[1]);       // run what the user typed
         std::cerr << "exec failed: " << std::strerror(errno) << "\n";
         _exit(127);                      // runs only if exec failed
