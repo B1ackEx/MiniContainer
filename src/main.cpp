@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "security.h"
 #include "syscall_filter.h"
+#include "logger.h"
 
 static void check(long result, const char* what) {
     if (result == -1) {
@@ -69,6 +70,7 @@ int main(int argc, char* argv[]) {
     check(waitpid(pid, &status, 0), "waitpid");
     if (WIFEXITED(status)) std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
     if (WIFSIGNALED(status)) std::cout << "Killed by signal " << WTERMSIG(status) << "\n";
+    logRun(argc, argv, status);
     rmdir("/sys/fs/cgroup/minic");  // clean up
     return 0;
 }
