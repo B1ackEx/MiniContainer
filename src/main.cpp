@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "security.h"
 
 static void check(long result, const char* what) {
     if (result == -1) {
@@ -45,6 +46,7 @@ static void runChild(char* argv[]) {
     check(chdir("/"), "chdir");
     check(mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
     check(setenv("PATH", "/bin", 1), "set PATH");
+    dropPrivileges();
     execvp(argv[1], &argv[1]);
     std::cerr << "exec failed: " << std::strerror(errno) << "\n";
     _exit(127);
