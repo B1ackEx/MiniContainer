@@ -1,40 +1,37 @@
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <sched.h>       // unshare
-#include <sys/mount.h>   // mount
-#include <sys/wait.h>    // waitpid
-#include <unistd.h>      // fork, execvp, sethostname
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-// Print what failed and why
-static void printError(const char* what) {
-    std::cerr << what << " failed: " << std::strerror(errno) << "\n";
+// Stop with a message if a system call returned -1
+static void check(long result, const char* what) {
+    if (result == -1) {
+        std::cerr << what << " failed: " << std::strerror(errno) << "\n";
+        _exit(1);
+    }
 }
 
-// Everything the child does before running your command
 static void runChild(char* argv[]) {
-    // Own hostname and own list of mounts
-    if (unshare(CLONE_NEWUTS | CLONE_NEWNS) == -1) {
-        printError("unshare");
-        _exit(1);
-    }
-    if (sethostname("minicontainer", 13) == -1) {
-        printError("sethostname");
-        _exit(1);
-    }
-    // Stop our mount changes from spreading to Kali
-    if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == -1) {
-        printError("making mounts private");
-        _exit(1);
-    }
-    // Fresh /proc that shows only this PID namespace
-    if (mount("proc", "/proc", "proc",
-              MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == -1) {
-        printError("mounting /proc");
-        _exit(1);
-    }
+    check(unshare(CLONE_NEWUTS | CLONE_NEWNS), "unshare");
+    check(sethostname("minicontainer", 13), "sethostname");
+    check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
+
+    // Make rootfs the new "/" and remove Kali's files from view
+    check(mount("rootfs", "rootfs", nullptr, MS_BIND | MS_REC, nullptr), "bind rootfs");
+    check(chdir("rootfs"), "enter rootfs");
+    check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
+    check(umount2(".", MNT_DETACH), "detach old root");
+    check(chdir("/"), "chdir");
+
+    check(mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
+    check(setenv("PATH", "/bin", 1), "set PATH");
     execvp(argv[1], &argv[1]);
-    printError("exec");
+    std::cerr << "exec failed: " << std::strerror(errno) << "\n";
     _exit(127);
 }
 
@@ -43,26 +40,13 @@ int main(int argc, char* argv[]) {
         std::cerr << "Usage: sudo ./minic <command>\n";
         return 1;
     }
-    // Must come BEFORE fork: only new children enter the PID namespace
-    if (unshare(CLONE_NEWPID) == -1) {
-        printError("PID unshare");
-        return 1;
-    }
+    check(unshare(CLONE_NEWPID), "PID unshare");
     pid_t pid = fork();
-    if (pid == -1) {
-        printError("fork");
-        return 1;
-    }
-    if (pid == 0) {
-        runChild(argv);
-    }
+    check(pid, "fork");
+    if (pid == 0) runChild(argv);
+
     int status = 0;
-    if (waitpid(pid, &status, 0) == -1) {
-        printError("waitpid");
-        return 1;
-    }
-    if (WIFEXITED(status)) {
-        std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
-    }
+    check(waitpid(pid, &status, 0), "waitpid");
+    if (WIFEXITED(status)) std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
     return 0;
 }
