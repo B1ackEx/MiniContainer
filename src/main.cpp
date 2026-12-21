@@ -12,6 +12,10 @@ int main(int argc, char* argv[]) {
     }
 
     pid_t pid = fork();
+       if (unshare(CLONE_NEWPID) == -1) {   // applies to the next child
+        std::cerr << "PID unshare failed: " << std::strerror(errno) << "\n";
+        return 1;
+    } 
     if (pid == -1) {
         std::cerr << "fork failed\n";
         return 1;
