@@ -2,6 +2,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -14,6 +16,7 @@
 #include "security.h"
 #include "syscall_filter.h"
 #include "logger.h"
+#include "state.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -21,6 +24,7 @@ struct Options {
     int cpuPercent = 50;
     int pids = 20;
     std::string hostname = "minicontainer";
+    bool detach = false;
 };
 
 static void check(long result, const char* what) {
@@ -38,8 +42,14 @@ static void writeFile(const std::string& path, const std::string& value) {
 }
 
 static void printUsage(std::ostream& out) {
-    out << "Usage: sudo ./minic [options] <command> [args...]\n"
-           "Options:\n"
+    out << "Usage:\n"
+           "  sudo ./minic run [options] <command> [args...]\n"
+           "  sudo ./minic ps [-a]\n"
+           "  sudo ./minic logs <id>\n"
+           "  sudo ./minic stop <id>\n"
+           "  sudo ./minic rm <id>\n"
+           "Options for run:\n"
+           "  -d, --detach     run in the background and print the container ID\n"
            "  --memory SIZE    memory limit, e.g. 100M, 512K, 1G (default 100M)\n"
            "  --cpu PERCENT    CPU limit, 1-100 (default 50)\n"
            "  --pids COUNT     maximum processes, 1-4096 (default 20)\n"
@@ -69,13 +79,14 @@ static bool validHostname(const std::string& s) {
     return true;
 }
 
-// Reads the --options. On success, cmdIndex is where the command starts.
+// Reads the options after "run". On success, cmdIndex is where the command starts.
 static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
-    int i = 1;
-    for (; i < argc && std::strncmp(argv[i], "--", 2) == 0; ++i) {
+    int i = 2;
+    for (; i < argc && argv[i][0] == '-'; ++i) {
         std::string flag = argv[i];
         if (flag == "--") { ++i; break; }
         if (flag == "--help") { printUsage(std::cout); std::exit(0); }
+        if (flag == "-d" || flag == "--detach") { opts.detach = true; continue; }
         if (i + 1 >= argc) {
             std::cerr << flag << " needs a value\n";
             return false;
@@ -116,17 +127,35 @@ static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
     return true;
 }
 
-static void setLimits(const Options& opts) {
-    writeFile("/sys/fs/cgroup/cgroup.subtree_control", "+memory +cpu +pids");
-    if (mkdir("/sys/fs/cgroup/minic", 0755) == -1 && errno != EEXIST) check(-1, "mkdir cgroup");
-    writeFile("/sys/fs/cgroup/minic/memory.max", opts.memory);
-    writeFile("/sys/fs/cgroup/minic/memory.swap.max", "0");
-    writeFile("/sys/fs/cgroup/minic/cpu.max", std::to_string(opts.cpuPercent * 1000) + " 100000");
-    writeFile("/sys/fs/cgroup/minic/pids.max", std::to_string(opts.pids));
+static std::string joinArgs(int argc, char* argv[], int from) {
+    std::string text;
+    for (int i = from; i < argc; ++i) {
+        if (i > from) text += ' ';
+        text += argv[i];
+    }
+    return text;
 }
 
-static void runChild(const Options& opts, char* cmd[]) {
-    writeFile("/sys/fs/cgroup/minic/cgroup.procs", "0");  // join the limited group
+static void setLimits(const Options& opts, const std::string& id) {
+    const std::string dir = cgroupDir(id);
+    writeFile(CGROUP_ROOT + "/cgroup.subtree_control", "+memory +cpu +pids");
+    if (mkdir(dir.c_str(), 0755) == -1 && errno != EEXIST) check(-1, "mkdir cgroup");
+    writeFile(dir + "/memory.max", opts.memory);
+    writeFile(dir + "/memory.swap.max", "0");
+    writeFile(dir + "/cpu.max", std::to_string(opts.cpuPercent * 1000) + " 100000");
+    writeFile(dir + "/pids.max", std::to_string(opts.pids));
+}
+
+// The cgroup can only be removed once its processes are fully gone
+static void removeCgroup(const std::string& id) {
+    for (int i = 0; i < 20; ++i) {
+        if (rmdir(cgroupDir(id).c_str()) == 0 || errno != EBUSY) return;
+        usleep(50000);
+    }
+}
+
+static void runChild(const Options& opts, const std::string& id, char* cmd[]) {
+    writeFile(cgroupDir(id) + "/cgroup.procs", "0");  // join the limited group
     check(unshare(CLONE_NEWUTS | CLONE_NEWNS), "unshare");
     check(sethostname(opts.hostname.c_str(), opts.hostname.size()), "sethostname");
     check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
@@ -144,22 +173,92 @@ static void runChild(const Options& opts, char* cmd[]) {
     _exit(127);
 }
 
-int main(int argc, char* argv[]) {
+static int runContainer(int argc, char* argv[]) {
     Options opts;
     int cmdIndex = 0;
     if (!parseArgs(argc, argv, opts, cmdIndex)) return 1;
 
-    setLimits(opts);
+    std::string id = newId();
+    if (id.empty()) return 1;
+    const std::string dir = stateDir(id);
+    writeText(dir + "/command", joinArgs(argc, argv, cmdIndex));
+    writeText(dir + "/started", std::to_string(std::time(nullptr)));
+
+    if (opts.detach) {
+        pid_t supervisor = fork();
+        if (supervisor == -1) {
+            std::cerr << "fork failed: " << std::strerror(errno) << "\n";
+            deleteState(id);
+            return 1;
+        }
+        if (supervisor > 0) {                       // original process: report and leave
+            writeText(dir + "/supervisor", std::to_string(supervisor));
+            std::cout << id << "\n";
+            return 0;
+        }
+        // From here on we are the background supervisor
+        setsid();
+        int out = open((dir + "/output.log").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int in = open("/dev/null", O_RDONLY);
+        if (out == -1 || in == -1) _exit(1);
+        dup2(in, 0);
+        dup2(out, 1);
+        dup2(out, 2);
+        close(in);
+        close(out);
+    } else {
+        writeText(dir + "/supervisor", std::to_string(getpid()));
+    }
+
+    setLimits(opts, id);
     check(unshare(CLONE_NEWPID), "PID unshare");
     pid_t pid = fork();
     check(pid, "fork");
-    if (pid == 0) runChild(opts, argv + cmdIndex);
+    if (pid == 0) runChild(opts, id, argv + cmdIndex);
+    writeText(dir + "/child", std::to_string(pid));
 
     int status = 0;
     check(waitpid(pid, &status, 0), "waitpid");
-    if (WIFEXITED(status)) std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
-    if (WIFSIGNALED(status)) std::cout << "Killed by signal " << WTERMSIG(status) << "\n";
-    logRun(argc, argv, status);
-    rmdir("/sys/fs/cgroup/minic");  // clean up
+    std::string result = "exited ?";
+    if (WIFEXITED(status)) {
+        std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
+        result = "exited " + std::to_string(WEXITSTATUS(status));
+    }
+    if (WIFSIGNALED(status)) {
+        std::cout << "Killed by signal " << WTERMSIG(status) << "\n";
+        result = "signal " + std::to_string(WTERMSIG(status));
+    }
+    writeText(dir + "/exit", result);
+    // logRun skips argv[0], so hand it the list starting just before the command
+    logRun(argc - (cmdIndex - 1), argv + (cmdIndex - 1), status);
+    removeCgroup(id);
+    if (!opts.detach) deleteState(id);   // background containers keep their record
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        printUsage(std::cerr);
+        return 1;
+    }
+    std::string action = argv[1];
+    if (action == "run") return runContainer(argc, argv);
+    if (action == "ps") return showContainers(argc > 2 && std::string(argv[2]) == "-a");
+    if (action == "stop" || action == "logs" || action == "rm") {
+        if (argc != 3) {
+            std::cerr << "Usage: ./minic " << action << " <id>\n";
+            return 1;
+        }
+        std::string id = argv[2];
+        if (action == "stop") return stopContainer(id);
+        if (action == "logs") return showLogs(id);
+        return removeContainer(id);
+    }
+    if (action == "--help" || action == "help") {
+        printUsage(std::cout);
+        return 0;
+    }
+    std::cerr << "unknown command: " << action << "\n";
+    printUsage(std::cerr);
+    return 1;
 }

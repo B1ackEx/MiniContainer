@@ -36,14 +36,12 @@ g++ -std=c++20 -Wall -Wextra src/main.cpp -o minic
 ## Usage
 Run from the project folder:
 ```bash
-sudo ./minic sh
+sudo ./minic run sh
 ```
 
 ## Limitations
 - Not a secure sandbox; do not run untrusted programs
 - Shares the host network
-- One container at a time
-- No `ps` or `stop` commands yet
 
 ## Tests
 ```bash
@@ -52,6 +50,16 @@ sudo bash tests/run_tests.sh
 
 ## Options
 ```bash
-sudo ./minic --memory 200M --cpu 25 --pids 50 --hostname web sh
+sudo ./minic run --memory 200M --cpu 25 --pids 50 --hostname web sh
 ```
 Run `./minic --help` for the list.
+
+## Commands
+```bash
+sudo ./minic run [options] <command>      # run in the foreground
+sudo ./minic run -d [options] <command>   # run in the background, prints an ID
+sudo ./minic ps [-a]                      # list containers (-a includes finished ones)
+sudo ./minic logs <id>                    # output of a background container
+sudo ./minic stop <id>                    # stop a container (immediate kill)
+sudo ./minic rm <id>                      # delete a finished container's record
+```

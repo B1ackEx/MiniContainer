@@ -18,81 +18,153 @@ report() {   # $1 = test name, $2 = 0 means it passed
 
 contains() { grep -q -- "$2" <<< "$1"; }
 
-out=$(./minic hostname 2>&1)
+# Safety net: stop any container a test leaves running
+kill_all() {
+    for f in /sys/fs/cgroup/minic-*/cgroup.kill; do
+        [ -e "$f" ] && echo 1 > "$f"
+    done
+    return 0
+}
+trap kill_all EXIT
+kill_all
+sleep 1
+
+out=$(./minic run hostname 2>&1)
 contains "$out" "minicontainer"
 report "own hostname" $?
 
-out=$(./minic sh -c 'echo PID $$' 2>&1)
+out=$(./minic run sh -c 'echo PID $$' 2>&1)
 contains "$out" "PID 1$"
 report "own PID namespace (PID 1)" $?
 
-out=$(./minic ps aux 2>&1)
+out=$(./minic run ps aux 2>&1)
 [ "$(grep -c . <<< "$out")" -le 4 ]
 report "own process list" $?
 
-out=$(./minic ls / 2>&1)
+out=$(./minic run ls / 2>&1)
 contains "$out" "proc" && ! contains "$out" "home"
 report "own filesystem (host files hidden)" $?
 
-out=$(./minic sh -c 'x=a; while true; do x=$x$x; done' 2>&1)
+out=$(./minic run sh -c 'x=a; while true; do x=$x$x; done' 2>&1)
 contains "$out" "Killed by signal 9"
 report "memory limit kills a greedy program" $?
 
-out=$(./minic sh -c 'i=0; while [ $i -lt 30 ]; do /bin/busybox sleep 3 & i=$((i+1)); done; wait' 2>&1)
+out=$(./minic run sh -c 'i=0; while [ $i -lt 30 ]; do /bin/busybox sleep 3 & i=$((i+1)); done; wait' 2>&1)
 contains "$out" "can't fork"
 report "process limit blocks extra processes" $?
 
-./minic sh -c 'while :; do :; done' > /dev/null 2>&1 &
+./minic run sh -c 'while :; do :; done' > /dev/null 2>&1 &
 runner=$!
 sleep 3
-throttled=$(awk '/nr_throttled/ {print $2}' /sys/fs/cgroup/minic/cpu.stat 2>/dev/null)
-echo 1 > /sys/fs/cgroup/minic/cgroup.kill
+cid=$(./minic ps | awk 'NR==2 {print $1}')
+throttled=$(awk '/nr_throttled/ {print $2}' "/sys/fs/cgroup/minic-$cid/cpu.stat" 2>/dev/null)
+./minic stop "$cid" > /dev/null 2>&1
+kill_all
 wait $runner
 [ "${throttled:-0}" -gt 0 ]
 report "CPU limit throttles a busy loop" $?
 
-out=$(./minic hostname hacked 2>&1)
+out=$(./minic run hostname hacked 2>&1)
 contains "$out" "Operation not permitted"
 report "root powers removed" $?
 
-out=$(./minic cat /proc/self/status 2>&1)
+out=$(./minic run cat /proc/self/status 2>&1)
 contains "$out" "CapEff:.0000000000000000"
 report "capabilities empty" $?
 
 contains "$out" "Seccomp:.2"
 report "seccomp filter active" $?
 
-out=$(./minic abcxyz 2>&1)
+out=$(./minic run abcxyz 2>&1)
 contains "$out" "Exit code: 127"
 report "missing command gives exit code 127" $?
 
 [ -s minic.log ]
 report "run log written" $?
 
-out=$(./minic --hostname web hostname 2>&1)
+out=$(./minic run --hostname web hostname 2>&1)
 contains "$out" "web"
 report "--hostname option" $?
 
-out=$(./minic --memory 20M sh -c 'x=a; while true; do x=$x$x; done' 2>&1)
+out=$(./minic run --memory 20M sh -c 'x=a; while true; do x=$x$x; done' 2>&1)
 contains "$out" "Killed by signal 9"
 report "--memory option" $?
 
-out=$(./minic --pids 5 sh -c 'i=0; while [ $i -lt 10 ]; do /bin/busybox sleep 3 & i=$((i+1)); done; wait' 2>&1)
+out=$(./minic run --pids 5 sh -c 'i=0; while [ $i -lt 10 ]; do /bin/busybox sleep 3 & i=$((i+1)); done; wait' 2>&1)
 contains "$out" "can't fork"
 report "--pids option" $?
 
-./minic --cpu 25 sh -c 'while :; do :; done' > /dev/null 2>&1 &
+./minic run --cpu 25 sh -c 'while :; do :; done' > /dev/null 2>&1 &
 runner=$!
 sleep 2
-cpumax=$(cat /sys/fs/cgroup/minic/cpu.max 2>/dev/null)
-echo 1 > /sys/fs/cgroup/minic/cgroup.kill
+cid=$(./minic ps | awk 'NR==2 {print $1}')
+cpumax=$(cat "/sys/fs/cgroup/minic-$cid/cpu.max" 2>/dev/null)
+./minic stop "$cid" > /dev/null 2>&1
+kill_all
 wait $runner
 contains "$cpumax" "^25000 100000"
 report "--cpu option sets cpu.max" $?
 
-out=$(./minic --cpu 500 ls 2>&1)
+out=$(./minic run --cpu 500 ls 2>&1)
 contains "$out" "cpu must be"
 report "bad option is rejected" $?
+
+id1=$(./minic run -d /bin/busybox sleep 30 2>&1)
+id2=$(./minic run -d /bin/busybox sleep 30 2>&1)
+grep -qE '^[0-9a-f]{6}$' <<< "$id1"
+report "background run prints a container ID" $?
+
+sleep 1
+out=$(./minic ps 2>&1)
+contains "$out" "$id1" && contains "$out" "$id2" && contains "$out" "running"
+report "ps lists two running containers" $?
+
+./minic stop "$id1" > /dev/null 2>&1
+out=$(./minic ps 2>&1)
+! contains "$out" "$id1" && contains "$out" "$id2"
+report "stop ends one container, the other keeps running" $?
+
+./minic stop "$id2" > /dev/null 2>&1
+sleep 1
+out=$(./minic ps -a 2>&1)
+contains "$out" "signal 9"
+report "ps -a shows stopped containers" $?
+
+./minic rm "$id1" > /dev/null 2>&1
+./minic rm "$id2" > /dev/null 2>&1
+out=$(./minic ps -a 2>&1)
+! contains "$out" "$id1"
+report "rm removes a container record" $?
+
+id3=$(./minic run -d sh -c 'echo hello from the box' 2>&1)
+sleep 2
+out=$(./minic logs "$id3" 2>&1)
+contains "$out" "hello from the box"
+report "logs shows a container's output" $?
+./minic rm "$id3" > /dev/null 2>&1
+
+out=$(./minic stop "../../etc" 2>&1)
+contains "$out" "invalid container id"
+report "bad container ID is rejected" $?
+
+out=$(./minic stop 000000 2>&1)
+contains "$out" "no such container"
+report "unknown container ID is reported" $?
+
+./minic run /bin/busybox sleep 30 > /tmp/minic_fg.out 2>&1 &
+runner=$!
+sleep 2
+cid=$(./minic ps | awk 'NR==2 {print $1}')
+./minic stop "$cid" > /dev/null 2>&1
+kill_all
+wait $runner
+contains "$(cat /tmp/minic_fg.out)" "Killed by signal 9"
+report "stop works on a foreground container" $?
+rm -f /tmp/minic_fg.out
+
+sleep 1
+if ls /sys/fs/cgroup | grep -q '^minic-'; then left=1; else left=0; fi
+report "no cgroups left behind" $left
 
 echo
 echo "$passed passed, $failed failed"
