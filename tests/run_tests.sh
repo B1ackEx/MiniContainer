@@ -69,6 +69,31 @@ report "missing command gives exit code 127" $?
 [ -s minic.log ]
 report "run log written" $?
 
+out=$(./minic --hostname web hostname 2>&1)
+contains "$out" "web"
+report "--hostname option" $?
+
+out=$(./minic --memory 20M sh -c 'x=a; while true; do x=$x$x; done' 2>&1)
+contains "$out" "Killed by signal 9"
+report "--memory option" $?
+
+out=$(./minic --pids 5 sh -c 'i=0; while [ $i -lt 10 ]; do /bin/busybox sleep 3 & i=$((i+1)); done; wait' 2>&1)
+contains "$out" "can't fork"
+report "--pids option" $?
+
+./minic --cpu 25 sh -c 'while :; do :; done' > /dev/null 2>&1 &
+runner=$!
+sleep 2
+cpumax=$(cat /sys/fs/cgroup/minic/cpu.max 2>/dev/null)
+echo 1 > /sys/fs/cgroup/minic/cgroup.kill
+wait $runner
+contains "$cpumax" "^25000 100000"
+report "--cpu option sets cpu.max" $?
+
+out=$(./minic --cpu 500 ls 2>&1)
+contains "$out" "cpu must be"
+report "bad option is rejected" $?
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

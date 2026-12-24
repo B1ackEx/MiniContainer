@@ -49,3 +49,9 @@ sudo ./minic sh
 ```bash
 sudo bash tests/run_tests.sh
 ```
+
+## Options
+```bash
+sudo ./minic --memory 200M --cpu 25 --pids 50 --hostname web sh
+```
+Run `./minic --help` for the list.
