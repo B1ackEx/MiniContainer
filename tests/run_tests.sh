@@ -178,6 +178,43 @@ out=$(./minic run sh -c 'echo ok > /tmp/f; cat /tmp/f' 2>&1)
 contains "$out" "^ok$"
 report "can still write to /tmp" $?
 
+out=$(./minic run cat /proc/net/dev 2>&1)
+contains "$out" "lo:" && ! contains "$out" "eth0"
+report "default container has only loopback" $?
+
+out=$(./minic run --net cat /proc/net/dev 2>&1)
+contains "$out" "eth0:"
+report "--net adds a virtual network interface" $?
+
+python3 -m http.server 8099 --directory tests --bind 0.0.0.0 > /dev/null 2>&1 &
+server=$!
+sleep 1
+
+out=$(./minic run --net sh -c '/bin/busybox wget -T 3 -qO- http://$MINIC_GATEWAY:8099/run_tests.sh' 2>&1)
+contains "$out" "Runs the MiniContainer checks"
+report "--net container reaches the host over the virtual cable" $?
+
+out=$(./minic run sh -c '/bin/busybox wget -T 3 -qO- http://127.0.0.1:8099/run_tests.sh' 2>&1)
+! contains "$out" "Runs the MiniContainer checks"
+report "default container cannot reach the host's network" $?
+
+kill $server
+wait $server 2>/dev/null
+
+nid=$(./minic run -d --net /bin/busybox sleep 30 2>&1)
+sleep 2
+ip -br link | grep -q "vh$nid"
+report "--net creates a virtual cable on the host" $?
+
+./minic stop "$nid" > /dev/null 2>&1
+sleep 1
+! ip -br link | grep -q "vh$nid"
+report "virtual cable removed after stop" $?
+./minic rm "$nid" > /dev/null 2>&1
+
+! iptables -w -t nat -S POSTROUTING | grep -q "10.200."
+report "NAT rules removed" $?
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -1,11 +1,13 @@
 #include <cctype>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <sched.h>
 #include <sys/mount.h>
@@ -17,6 +19,7 @@
 #include "syscall_filter.h"
 #include "logger.h"
 #include "state.h"
+#include "network.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -25,6 +28,7 @@ struct Options {
     int pids = 20;
     std::string hostname = "minicontainer";
     bool detach = false;
+    bool net = false;
 };
 
 static void check(long result, const char* what) {
@@ -50,6 +54,7 @@ static void printUsage(std::ostream& out) {
            "  sudo ./minic rm <id>\n"
            "Options for run:\n"
            "  -d, --detach     run in the background and print the container ID\n"
+           "  --net            private network with internet access (default: loopback only)\n"
            "  --memory SIZE    memory limit, e.g. 100M, 512K, 1G (default 100M)\n"
            "  --cpu PERCENT    CPU limit, 1-100 (default 50)\n"
            "  --pids COUNT     maximum processes, 1-4096 (default 20)\n"
@@ -87,6 +92,7 @@ static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
         if (flag == "--") { ++i; break; }
         if (flag == "--help") { printUsage(std::cout); std::exit(0); }
         if (flag == "-d" || flag == "--detach") { opts.detach = true; continue; }
+        if (flag == "--net") { opts.net = true; continue; }
         if (i + 1 >= argc) {
             std::cerr << flag << " needs a value\n";
             return false;
@@ -154,9 +160,26 @@ static void removeCgroup(const std::string& id) {
     }
 }
 
-static void runChild(const Options& opts, const std::string& id, char* cmd[]) {
+// readyFd: we tell the parent our network namespace exists.
+// goFd: the parent tells us the network is set up (or closes it if setup failed).
+static void runChild(const Options& opts, const std::string& id, char* cmd[],
+                     int readyFd, int goFd) {
     writeFile(cgroupDir(id) + "/cgroup.procs", "0");  // join the limited group
-    check(unshare(CLONE_NEWUTS | CLONE_NEWNS), "unshare");
+    check(unshare(CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWNET), "unshare");
+
+    sendText(readyFd, "r");
+    close(readyFd);
+    char reply[128] = {0};
+    ssize_t got = read(goFd, reply, sizeof reply - 1);
+    close(goFd);
+    if (got <= 0) _exit(1);                           // the parent could not set up the network
+    std::istringstream words(reply);
+    std::string gateway, ip;
+    if (words >> gateway >> ip) {                     // "none" gives only one word
+        setenv("MINIC_GATEWAY", gateway.c_str(), 1);
+        setenv("MINIC_IP", ip.c_str(), 1);
+    }
+
     check(sethostname(opts.hostname.c_str(), opts.hostname.size()), "sethostname");
     check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
     check(mount("rootfs", "rootfs", nullptr, MS_BIND | MS_REC, nullptr), "bind rootfs");
@@ -166,6 +189,7 @@ static void runChild(const Options& opts, const std::string& id, char* cmd[]) {
     check(chdir("/"), "chdir");
     check(mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
     check(setenv("PATH", "/bin", 1), "set PATH");
+    signal(SIGPIPE, SIG_DFL);
     dropPrivileges();
     applySyscallFilter();
     execvp(cmd[0], cmd);
@@ -184,10 +208,22 @@ static int runContainer(int argc, char* argv[]) {
     writeText(dir + "/command", joinArgs(argc, argv, cmdIndex));
     writeText(dir + "/started", std::to_string(std::time(nullptr)));
 
+    // Pick the subnet before any fork, so two containers never get the same one
+    int subnet = 0;
+    if (opts.net) {
+        subnet = allocateSubnet(id);
+        if (subnet == 0) {
+            std::cerr << "no free network subnet\n";
+            deleteState(id);
+            return 1;
+        }
+    }
+
     if (opts.detach) {
         pid_t supervisor = fork();
         if (supervisor == -1) {
             std::cerr << "fork failed: " << std::strerror(errno) << "\n";
+            unlink((dir + "/net").c_str());
             deleteState(id);
             return 1;
         }
@@ -211,14 +247,41 @@ static int runContainer(int argc, char* argv[]) {
     }
 
     setLimits(opts, id);
-    check(unshare(CLONE_NEWPID), "PID unshare");
-    pid_t pid = fork();
+
+    int ready[2], go[2];
+    check(pipe(ready), "pipe");
+    check(pipe(go), "pipe");
+    // clone() puts only the child in the new PID namespace, so the parent can still start programs later
+    pid_t pid = syscall(SYS_clone, SIGCHLD | CLONE_NEWPID, nullptr, nullptr, nullptr, nullptr);
     check(pid, "fork");
-    if (pid == 0) runChild(opts, id, argv + cmdIndex);
+    if (pid == 0) {
+        close(ready[0]);
+        close(go[1]);
+        runChild(opts, id, argv + cmdIndex, ready[1], go[0]);
+    }
+    close(ready[1]);
+    close(go[0]);
     writeText(dir + "/child", std::to_string(pid));
+
+    // Wait until the child has its own network namespace, then set it up from outside
+    std::string reply = "none";
+    char byte;
+    if (read(ready[0], &byte, 1) == 1) {
+        if (!setupNetwork(id, pid, subnet)) {
+            std::cerr << "network setup failed\n";
+            reply.clear();                          // the child sees nothing and exits
+        } else if (subnet > 0) {
+            reply = hostIpOf(subnet) + " " + containerIpOf(subnet);
+        }
+    }
+    if (!reply.empty()) sendText(go[1], reply);
+    close(go[1]);
+    close(ready[0]);
 
     int status = 0;
     check(waitpid(pid, &status, 0), "waitpid");
+    teardownNetwork(id, subnet);                    // before "exit" is written, so stop waits for it
+
     std::string result = "exited ?";
     if (WIFEXITED(status)) {
         std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
@@ -237,6 +300,7 @@ static int runContainer(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);   // writing to a closed pipe should give an error, not kill us
     if (argc < 2) {
         printUsage(std::cerr);
         return 1;

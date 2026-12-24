@@ -9,6 +9,7 @@ It runs a command in an isolated environment without using Docker.
 - Memory, CPU and process limits (cgroups v2)
 - Dropped capabilities and a seccomp filter for selected system calls
 - Runs the command as an unprivileged user (uid 1000) inside the container
+- Private network (loopback only by default); `--net` adds a virtual cable to the host with NAT to the internet
 - Run log in `minic.log`
 
 ## How it works
@@ -42,7 +43,6 @@ sudo ./minic run sh
 
 ## Limitations
 - Not a secure sandbox; do not run untrusted programs
-- Shares the host network
 
 ## Tests
 ```bash
@@ -74,3 +74,15 @@ python3 dashboard/dashboard.py --once   # print once and exit
 
 ## Running as a normal user inside
 The container's program runs as uid 1000, not root. `rootfs` needs `etc/passwd`, `etc/group` and a world-writable `tmp`, and its files are owned by root so the program cannot change them. Edit `rootfs` with `sudo`.
+
+## Networking
+By default a container has its own network namespace with only a loopback interface.
+With `--net` it gets a virtual cable (veth pair) to the host, its own address in
+10.200.N.0/24, and internet access through NAT. Inside, `$MINIC_IP` and `$MINIC_GATEWAY`
+hold its address and the host's address.
+```bash
+sudo ./minic run --net sh -c 'echo $MINIC_IP; /bin/busybox wget -T 5 -qO- http://example.com'
+```
+Notes: IPv4 only. `--net` turns on IP forwarding on the host and does not turn it off again.
+A `--net` container can also reach services listening on the host at the gateway address.
+The rootfs needs `etc/resolv.conf` and the `wget` applet for the example above.
