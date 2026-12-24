@@ -8,6 +8,7 @@ It runs a command in an isolated environment without using Docker.
 - Own filesystem (mount namespace and pivot_root)
 - Memory, CPU and process limits (cgroups v2)
 - Dropped capabilities and a seccomp filter for selected system calls
+- Runs the command as an unprivileged user (uid 1000) inside the container
 - Run log in `minic.log`
 
 ## How it works
@@ -70,3 +71,6 @@ A small Python script (standard library only) that shows memory, CPU and process
 python3 dashboard/dashboard.py          # refreshes every 2 seconds
 python3 dashboard/dashboard.py --once   # print once and exit
 ```
+
+## Running as a normal user inside
+The container's program runs as uid 1000, not root. `rootfs` needs `etc/passwd`, `etc/group` and a world-writable `tmp`, and its files are owned by root so the program cannot change them. Edit `rootfs` with `sudo`.

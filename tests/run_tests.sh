@@ -166,6 +166,18 @@ sleep 1
 if ls /sys/fs/cgroup | grep -q '^minic-'; then left=1; else left=0; fi
 report "no cgroups left behind" $left
 
+out=$(./minic run id 2>&1)
+contains "$out" "uid=1000"
+report "program runs as an unprivileged user" $?
+
+out=$(./minic run sh -c 'echo x > /bin/blocked' 2>&1)
+contains "$out" "Permission denied"
+report "cannot modify system folders" $?
+
+out=$(./minic run sh -c 'echo ok > /tmp/f; cat /tmp/f' 2>&1)
+contains "$out" "^ok$"
+report "can still write to /tmp" $?
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]
