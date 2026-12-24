@@ -44,3 +44,8 @@ sudo ./minic sh
 - Shares the host network
 - One container at a time
 - No `ps` or `stop` commands yet
+
+## Tests
+```bash
+sudo bash tests/run_tests.sh
+```
