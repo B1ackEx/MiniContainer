@@ -20,6 +20,7 @@
 #include "logger.h"
 #include "state.h"
 #include "network.h"
+#include "overlay.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -163,7 +164,7 @@ static void removeCgroup(const std::string& id) {
 // readyFd: we tell the parent our network namespace exists.
 // goFd: the parent tells us the network is set up (or closes it if setup failed).
 static void runChild(const Options& opts, const std::string& id, char* cmd[],
-                     int readyFd, int goFd) {
+                     int readyFd, int goFd, const std::string& overlayOpts) {
     writeFile(cgroupDir(id) + "/cgroup.procs", "0");  // join the limited group
     check(unshare(CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWNET), "unshare");
 
@@ -182,8 +183,10 @@ static void runChild(const Options& opts, const std::string& id, char* cmd[],
 
     check(sethostname(opts.hostname.c_str(), opts.hostname.size()), "sethostname");
     check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
-    check(mount("rootfs", "rootfs", nullptr, MS_BIND | MS_REC, nullptr), "bind rootfs");
-    check(chdir("rootfs"), "enter rootfs");
+    // Stack this container's private layer on top of the read-only rootfs
+    const std::string merged = mergedDir(id);
+    check(mount("overlay", merged.c_str(), "overlay", 0, overlayOpts.c_str()), "mount overlay");
+    check(chdir(merged.c_str()), "enter root");
     check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
     check(umount2(".", MNT_DETACH), "detach old root");
     check(chdir("/"), "chdir");
@@ -207,6 +210,14 @@ static int runContainer(int argc, char* argv[]) {
     const std::string dir = stateDir(id);
     writeText(dir + "/command", joinArgs(argc, argv, cmdIndex));
     writeText(dir + "/started", std::to_string(std::time(nullptr)));
+
+    // Filesystem layers: rootfs stays read-only underneath, changes go into a per-container layer
+    const std::string base = baseImage();
+    if (base.empty() || !makeLayers(id)) {
+        deleteState(id);
+        return 1;
+    }
+    const std::string overlayOpts = overlayOptions(id, base);
 
     // Pick the subnet before any fork, so two containers never get the same one
     int subnet = 0;
@@ -257,7 +268,7 @@ static int runContainer(int argc, char* argv[]) {
     if (pid == 0) {
         close(ready[0]);
         close(go[1]);
-        runChild(opts, id, argv + cmdIndex, ready[1], go[0]);
+        runChild(opts, id, argv + cmdIndex, ready[1], go[0], overlayOpts);
     }
     close(ready[1]);
     close(go[0]);
@@ -280,6 +291,7 @@ static int runContainer(int argc, char* argv[]) {
 
     int status = 0;
     check(waitpid(pid, &status, 0), "waitpid");
+    removeLayers(id);
     teardownNetwork(id, subnet);                    // before "exit" is written, so stop waits for it
 
     std::string result = "exited ?";

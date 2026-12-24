@@ -7,6 +7,7 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -62,9 +63,8 @@ inline std::string newId() {
 }
 
 inline void deleteState(const std::string& id) {
-    for (const char* name : {"command", "started", "supervisor", "child", "exit", "output.log"})
-        unlink((stateDir(id) + "/" + name).c_str());
-    rmdir(stateDir(id).c_str());
+    std::error_code ec;
+    std::filesystem::remove_all(stateDir(id), ec);
 }
 
 inline bool isAlive(long pid) {

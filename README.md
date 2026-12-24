@@ -10,6 +10,7 @@ It runs a command in an isolated environment without using Docker.
 - Dropped capabilities and a seccomp filter for selected system calls
 - Runs the command as an unprivileged user (uid 1000) inside the container
 - Private network (loopback only by default); `--net` adds a virtual cable to the host with NAT to the internet
+- Layered filesystem (overlayfs): `rootfs` is a shared read-only base and each container writes to its own layer
 - Run log in `minic.log`
 
 ## How it works
@@ -86,3 +87,9 @@ sudo ./minic run --net sh -c 'echo $MINIC_IP; /bin/busybox wget -T 5 -qO- http:/
 Notes: IPv4 only. `--net` turns on IP forwarding on the host and does not turn it off again.
 A `--net` container can also reach services listening on the host at the gateway address.
 The rootfs needs `etc/resolv.conf` and the `wget` applet for the example above.
+
+## Filesystem layers
+`rootfs` is the read-only base image. Each container gets an overlayfs on top of it: changes go to
+`/run/minic/<id>/upper` (copy-on-write) and the base is never modified. The layer is deleted when
+the container ends, so every container starts clean. Nothing is committed back to the base.
+The layer lives in RAM (`/run` is tmpfs), so it counts against the container's memory limit.

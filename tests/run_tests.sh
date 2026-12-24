@@ -215,6 +215,26 @@ report "virtual cable removed after stop" $?
 ! iptables -w -t nat -S POSTROUTING | grep -q "10.200."
 report "NAT rules removed" $?
 
+./minic run sh -c 'echo changed > /tmp/layer-test' > /dev/null 2>&1
+[ ! -e rootfs/tmp/layer-test ]
+report "container writes never change the base image" $?
+
+./minic run sh -c 'echo secret > /tmp/leftover' > /dev/null 2>&1
+out=$(./minic run ls /tmp 2>&1)
+! contains "$out" "leftover"
+report "each container starts from a clean base" $?
+
+lid=$(./minic run -d sh -c 'echo data > /tmp/inupper; /bin/busybox sleep 30' 2>&1)
+sleep 2
+[ -f "/run/minic/$lid/upper/tmp/inupper" ]
+report "changes are stored in the container's own layer" $?
+
+./minic stop "$lid" > /dev/null 2>&1
+sleep 1
+[ ! -d "/run/minic/$lid/upper" ]
+report "layer removed when the container ends" $?
+./minic rm "$lid" > /dev/null 2>&1
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]
