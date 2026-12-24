@@ -63,3 +63,10 @@ sudo ./minic logs <id>                    # output of a background container
 sudo ./minic stop <id>                    # stop a container (immediate kill)
 sudo ./minic rm <id>                      # delete a finished container's record
 ```
+
+## Dashboard
+A small Python script (standard library only) that shows memory, CPU and process counts for each container.
+```bash
+python3 dashboard/dashboard.py          # refreshes every 2 seconds
+python3 dashboard/dashboard.py --once   # print once and exit
+```
