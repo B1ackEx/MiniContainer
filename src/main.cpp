@@ -20,6 +20,10 @@
 #include "logger.h"
 #include "state.h"
 #include "network.h"
+
+#ifndef MINIC_VERSION
+#define MINIC_VERSION "dev"
+#endif
 #include "overlay.h"
 
 // Settings the user can change with --options
@@ -329,6 +333,10 @@ int main(int argc, char* argv[]) {
         if (action == "stop") return stopContainer(id);
         if (action == "logs") return showLogs(id);
         return removeContainer(id);
+    }
+    if (action == "--version" || action == "version") {
+        std::cout << "minic " << MINIC_VERSION << "\n";
+        return 0;
     }
     if (action == "--help" || action == "help") {
         printUsage(std::cout);

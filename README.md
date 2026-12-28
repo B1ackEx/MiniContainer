@@ -1,5 +1,7 @@
 # MiniContainer
 
+[![CI](https://github.com/b1ackex/MiniContainer/actions/workflows/ci.yml/badge.svg)](https://github.com/b1ackex/MiniContainer/actions/workflows/ci.yml)
+
 A small container runtime for Linux, written in C++ from scratch. It runs a command in an isolated
 environment using kernel features directly, without Docker or any other container tool.
 
@@ -155,3 +157,21 @@ scripts/make_rootfs.sh  builds the base image
 - `stop` is an immediate kill with no graceful shutdown.
 - Container records live in `/run/minic` and disappear on reboot. If `minic` itself is killed with
   `kill -9`, remove leftovers with `sudo ./minic rm <id>` and `tests/cleanup_network.sh`.
+
+## Escape lab
+```bash
+sudo bash tests/escape_lab.sh
+```
+Runs 16 attacks from inside a container (reading host files, walking out of the root, killing host
+processes, mounting, ptrace, becoming root, memory and fork bombs, reaching the host network) and
+shows which mechanism stopped each one.
+
+## Building and releases
+```bash
+make            # build ./minic
+make test       # run the test suite (needs sudo)
+./minic --version
+```
+Pre-built packages (the program, scripts, tests and dashboard) are attached to each
+[release](https://github.com/b1ackex/MiniContainer/releases) together with a SHA-256 checksum.
+Pushing a tag such as `v1.1.0` builds and publishes a release automatically.
