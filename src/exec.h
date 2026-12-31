@@ -27,6 +27,17 @@ inline int execInContainer(const std::string& id, char* cmd[]) {
         return 1;
     }
 
+    // Use the same system call filter as the container itself
+    std::string seccompMode = readText(stateDir(id) + "/seccomp");
+    if (!seccompMode.empty() && seccompMode != "default") {
+        std::string problem;
+        if (!loadAllowList(seccompMode, g_allowList, problem)) {
+            std::cerr << problem << "\n";
+            return 1;
+        }
+        g_useAllowList = true;
+    }
+
     // Open everything we need while we can still see the host's files.
     // O_CLOEXEC closes these descriptors when the new program starts, so it cannot keep them.
     const std::string proc = "/proc/" + std::to_string(target);

@@ -35,6 +35,7 @@ struct Options {
     std::string hostname = "minicontainer";
     bool detach = false;
     bool net = false;
+    std::string seccomp = "default";
 };
 
 static void check(long result, const char* what) {
@@ -65,7 +66,8 @@ static void printUsage(std::ostream& out) {
            "  --memory SIZE    memory limit, e.g. 100M, 512K, 1G (default 100M)\n"
            "  --cpu PERCENT    CPU limit, 1-100 (default 50)\n"
            "  --pids COUNT     maximum processes, 1-4096 (default 20)\n"
-           "  --hostname NAME  hostname inside the container (default minicontainer)\n";
+           "  --hostname NAME  hostname inside the container (default minicontainer)\n"
+           "  --seccomp MODE   syscall filter: default (block-list), strict (allow-list) or a profile file\n";
 }
 
 static bool validMemory(const std::string& s) {
@@ -127,6 +129,8 @@ static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
                 return false;
             }
             opts.hostname = value;
+        } else if (flag == "--seccomp") {
+            opts.seccomp = value;
         } else {
             std::cerr << "unknown option " << flag << "\n";
             return false;
@@ -216,6 +220,23 @@ static int runContainer(int argc, char* argv[]) {
     const std::string dir = stateDir(id);
     writeText(dir + "/command", joinArgs(argc, argv, cmdIndex));
     writeText(dir + "/started", std::to_string(std::time(nullptr)));
+
+    // Resolve the seccomp profile now, while the host's files are still visible
+    std::string profilePath = resolveProfile(opts.seccomp);
+    if (profilePath == "!") {
+        deleteState(id);
+        return 1;
+    }
+    if (!profilePath.empty()) {
+        std::string problem;
+        if (!loadAllowList(profilePath, g_allowList, problem)) {
+            std::cerr << problem << "\n";
+            deleteState(id);
+            return 1;
+        }
+        g_useAllowList = true;
+    }
+    writeText(dir + "/seccomp", profilePath.empty() ? "default" : profilePath);
 
     // Filesystem layers: rootfs stays read-only underneath, changes go into a per-container layer
     const std::string base = baseImage();

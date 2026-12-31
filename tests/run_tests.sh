@@ -286,6 +286,47 @@ out=$(./minic exec "../x" hostname 2>&1)
 contains "$out" "invalid container id"
 report "exec rejects a bad container ID" $?
 
+g++ -std=c++17 -static -O1 tests/probe.cpp -o /tmp/minic_probe && cp /tmp/minic_probe rootfs/bin/probe
+
+out=$(./minic run probe memfd 2>&1)
+contains "$out" "ALLOWED"
+report "default filter allows memfd_create (control)" $?
+
+out=$(./minic run --seccomp strict probe memfd 2>&1)
+contains "$out" "denied"
+report "strict allow-list denies memfd_create" $?
+
+out=$(./minic run --seccomp strict sh -c 'echo works; ls /; id' 2>&1)
+contains "$out" "works" && contains "$out" "uid=1000" && contains "$out" "Exit code: 0"
+report "ordinary commands run under the strict profile" $?
+
+out=$(./minic run --seccomp strict ps aux 2>&1)
+contains "$out" "PID" && contains "$out" "Exit code: 0"
+report "ps works under the strict profile" $?
+
+out=$(./minic run --seccomp strict cat /proc/self/status 2>&1)
+contains "$out" "Seccomp:.2"
+report "strict profile installs a seccomp filter" $?
+
+sid=$(./minic run -d --seccomp strict /bin/busybox sleep 60 2>&1)
+sleep 2
+out=$(./minic exec "$sid" probe memfd 2>&1)
+contains "$out" "denied"
+report "exec inherits the container's strict profile" $?
+./minic stop "$sid" > /dev/null 2>&1
+sleep 1
+./minic rm "$sid" > /dev/null 2>&1
+
+out=$(./minic run --seccomp /nonexistent.txt hostname 2>&1)
+contains "$out" "not found"
+report "missing profile is reported" $?
+
+printf 'read\nwrite\n' > /tmp/minic_bad_profile.txt
+out=$(./minic run --seccomp /tmp/minic_bad_profile.txt hostname 2>&1)
+contains "$out" "must allow"
+report "profile without execve is rejected" $?
+rm -f /tmp/minic_bad_profile.txt rootfs/bin/probe /tmp/minic_probe
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]
