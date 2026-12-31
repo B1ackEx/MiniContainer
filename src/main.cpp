@@ -25,6 +25,7 @@
 #define MINIC_VERSION "dev"
 #endif
 #include "overlay.h"
+#include "exec.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -56,6 +57,7 @@ static void printUsage(std::ostream& out) {
            "  sudo ./minic ps [-a]\n"
            "  sudo ./minic logs <id>\n"
            "  sudo ./minic stop <id>\n"
+           "  sudo ./minic exec <id> [command]\n"
            "  sudo ./minic rm <id>\n"
            "Options for run:\n"
            "  -d, --detach     run in the background and print the container ID\n"
@@ -324,6 +326,15 @@ int main(int argc, char* argv[]) {
     std::string action = argv[1];
     if (action == "run") return runContainer(argc, argv);
     if (action == "ps") return showContainers(argc > 2 && std::string(argv[2]) == "-a");
+    if (action == "exec") {
+        if (argc < 3) {
+            std::cerr << "Usage: ./minic exec <id> [command]\n";
+            return 1;
+        }
+        static char defaultShell[] = "sh";
+        char* shell[] = {defaultShell, nullptr};
+        return execInContainer(argv[2], argc > 3 ? argv + 3 : shell);
+    }
     if (action == "stop" || action == "logs" || action == "rm") {
         if (argc != 3) {
             std::cerr << "Usage: ./minic " << action << " <id>\n";

@@ -63,6 +63,7 @@ sudo ./minic run [options] <command>      # run in the foreground
 sudo ./minic run -d [options] <command>   # run in the background, prints an ID
 sudo ./minic ps [-a]                      # list containers (-a includes finished ones)
 sudo ./minic logs <id>                    # output of a background container
+sudo ./minic exec <id> [command]          # run a command (default: sh) inside a running container
 sudo ./minic stop <id>                    # stop a container (immediate kill)
 sudo ./minic rm <id>                      # delete a finished container's record
 ```
@@ -175,3 +176,13 @@ make test       # run the test suite (needs sudo)
 Pre-built packages (the program, scripts, tests and dashboard) are attached to each
 [release](https://github.com/b1ackex/MiniContainer/releases) together with a SHA-256 checksum.
 Pushing a tag such as `v1.1.0` builds and publishes a release automatically.
+
+## Running commands in a container
+```bash
+sudo ./minic run -d --hostname web /bin/busybox sleep 300
+sudo ./minic exec <id> sh        # interactive shell inside it
+sudo ./minic exec <id> ps
+```
+`exec` joins the container's namespaces (with `setns`) and its cgroup, so its limits apply, and the
+new process gets the same restrictions as the container's own program: unprivileged user, no
+capabilities and the seccomp filter. It returns the command's exit code.

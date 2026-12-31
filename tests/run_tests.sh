@@ -235,6 +235,57 @@ sleep 1
 report "layer removed when the container ends" $?
 ./minic rm "$lid" > /dev/null 2>&1
 
+xid=$(./minic run -d --hostname web sh -c 'echo shared > /tmp/x; /bin/busybox sleep 60' 2>&1)
+sleep 2
+
+out=$(./minic exec "$xid" hostname 2>&1)
+contains "$out" "web"
+report "exec joins the container's hostname" $?
+
+out=$(./minic exec "$xid" cat /tmp/x 2>&1)
+contains "$out" "shared"
+report "exec sees the container's files" $?
+
+out=$(./minic exec "$xid" ps 2>&1)
+contains "$out" "sleep"
+report "exec sees the container's processes" $?
+
+out=$(./minic exec "$xid" id 2>&1)
+contains "$out" "uid=1000"
+report "exec runs as the unprivileged user" $?
+
+out=$(./minic exec "$xid" cat /proc/self/status 2>&1)
+contains "$out" "Seccomp:.2" && contains "$out" "CapEff:.0000000000000000"
+report "exec applies seccomp and drops capabilities" $?
+
+out=$(./minic exec "$xid" ls /home 2>&1)
+contains "$out" "No such file"
+report "exec cannot see host files" $?
+
+./minic exec "$xid" sh -c 'exit 7' > /dev/null 2>&1
+[ $? -eq 7 ]
+report "exec returns the command's exit code" $?
+
+before=$(wc -l < "/sys/fs/cgroup/minic-$xid/cgroup.procs")
+./minic exec "$xid" /bin/busybox sleep 4 > /dev/null 2>&1 &
+helper=$!
+sleep 1
+during=$(wc -l < "/sys/fs/cgroup/minic-$xid/cgroup.procs")
+wait $helper
+[ "$during" -gt "$before" ]
+report "exec process joins the container's cgroup" $?
+
+./minic stop "$xid" > /dev/null 2>&1
+sleep 1
+out=$(./minic exec "$xid" hostname 2>&1)
+contains "$out" "not running"
+report "exec refuses a stopped container" $?
+./minic rm "$xid" > /dev/null 2>&1
+
+out=$(./minic exec "../x" hostname 2>&1)
+contains "$out" "invalid container id"
+report "exec rejects a bad container ID" $?
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]
