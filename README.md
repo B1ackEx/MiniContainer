@@ -205,3 +205,13 @@ sudo bash scripts/benchmark.sh      # writes docs/benchmarks.md (compares with D
 ```
 See [docs/benchmarks.md](docs/benchmarks.md) for startup time, memory overhead, image size, CPU cost and a
 side-by-side isolation check against Docker's defaults.
+
+## Web dashboard
+A browser view of the same data with live charts, a log viewer and a Stop button (FastAPI).
+```bash
+sudo apt install python3-fastapi python3-uvicorn
+sudo python3 dashboard/web.py          # open http://127.0.0.1:8765  (without sudo it is read-only)
+```
+It listens on localhost only. Every request's `Host` header is checked (against DNS rebinding),
+stopping a container needs a random per-run token (against cross-site requests), and container IDs
+are validated before they are used in a path.

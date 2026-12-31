@@ -15,7 +15,7 @@ jobs:
       - name: Run the program
         run: ./minic --version && ./minic --help
       - name: Check the Python dashboard
-        run: python3 -m py_compile dashboard/dashboard.py
+        run: python3 -m py_compile dashboard/dashboard.py dashboard/web.py
       - name: Check the shell scripts
         run: |
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
