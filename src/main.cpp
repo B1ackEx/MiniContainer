@@ -26,6 +26,7 @@
 #endif
 #include "overlay.h"
 #include "exec.h"
+#include "image.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -36,6 +37,7 @@ struct Options {
     bool detach = false;
     bool net = false;
     std::string seccomp = "default";
+    std::string image = "base";
 };
 
 static void check(long result, const char* what) {
@@ -59,6 +61,8 @@ static void printUsage(std::ostream& out) {
            "  sudo ./minic logs <id>\n"
            "  sudo ./minic stop <id>\n"
            "  sudo ./minic exec <id> [command]\n"
+           "  sudo ./minic commit <id> <image>\n"
+           "  sudo ./minic image ls | save <image> <file.tar> | load <file.tar> <image> | rm <image>\n"
            "  sudo ./minic rm <id>\n"
            "Options for run:\n"
            "  -d, --detach     run in the background and print the container ID\n"
@@ -67,7 +71,8 @@ static void printUsage(std::ostream& out) {
            "  --cpu PERCENT    CPU limit, 1-100 (default 50)\n"
            "  --pids COUNT     maximum processes, 1-4096 (default 20)\n"
            "  --hostname NAME  hostname inside the container (default minicontainer)\n"
-           "  --seccomp MODE   syscall filter: default (block-list), strict (allow-list) or a profile file\n";
+           "  --seccomp MODE   syscall filter: default (block-list), strict (allow-list) or a profile file\n"
+           "  --image NAME     start from a saved image (default: base, the rootfs folder)\n";
 }
 
 static bool validMemory(const std::string& s) {
@@ -131,6 +136,12 @@ static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
             opts.hostname = value;
         } else if (flag == "--seccomp") {
             opts.seccomp = value;
+        } else if (flag == "--image") {
+            if (value != "base" && !validImageName(value)) {
+                std::cerr << "image names may use letters, digits, - _ . (up to 40 characters)\n";
+                return false;
+            }
+            opts.image = value;
         } else {
             std::cerr << "unknown option " << flag << "\n";
             return false;
@@ -237,9 +248,10 @@ static int runContainer(int argc, char* argv[]) {
         g_useAllowList = true;
     }
     writeText(dir + "/seccomp", profilePath.empty() ? "default" : profilePath);
+    writeText(dir + "/image", opts.image);
 
     // Filesystem layers: rootfs stays read-only underneath, changes go into a per-container layer
-    const std::string base = baseImage();
+    const std::string base = baseImage(opts.image);
     if (base.empty() || !makeLayers(id)) {
         deleteState(id);
         return 1;
@@ -347,6 +359,14 @@ int main(int argc, char* argv[]) {
     std::string action = argv[1];
     if (action == "run") return runContainer(argc, argv);
     if (action == "ps") return showContainers(argc > 2 && std::string(argv[2]) == "-a");
+    if (action == "image") return imageCommand(argc, argv);
+    if (action == "commit") {
+        if (argc != 4) {
+            std::cerr << "Usage: ./minic commit <id> <image-name>\n";
+            return 1;
+        }
+        return commitContainer(argv[2], argv[3]);
+    }
     if (action == "exec") {
         if (argc < 3) {
             std::cerr << "Usage: ./minic exec <id> [command]\n";

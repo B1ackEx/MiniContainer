@@ -48,11 +48,11 @@ flowchart TD
 
 ## Quick start
 ```bash
-sudo apt install build-essential busybox iptables python3
+sudo apt install build-essential libarchive-dev busybox iptables python3
 git clone https://github.com/b1ackex/MiniContainer.git
 cd MiniContainer
 bash scripts/make_rootfs.sh
-g++ -std=c++20 -Wall -Wextra src/main.cpp -o minic
+make
 sudo ./minic run sh
 ```
 Always run `minic` from the project folder, because it looks for `./rootfs`.
@@ -215,3 +215,20 @@ sudo python3 dashboard/web.py          # open http://127.0.0.1:8765  (without su
 It listens on localhost only. Every request's `Host` header is checked (against DNS rebinding),
 stopping a container needs a random per-run token (against cross-site requests), and container IDs
 are validated before they are used in a path.
+
+## Images
+`base` is the `rootfs` folder. Other images live in `images/` (not committed to git).
+```bash
+sudo ./minic run -d sh -c 'echo built > /tmp/marker; /bin/busybox sleep 300'
+sudo ./minic commit <id> myimage                 # save the running container's state as an image
+sudo ./minic run --image myimage cat /tmp/marker # start a new container from it
+sudo ./minic image ls
+sudo ./minic image save myimage myimage.tar      # export; share the tar file
+sudo ./minic image load myimage.tar copy         # import
+sudo ./minic image rm copy
+```
+`commit` copies the container's root as it sees it (`/proc/<pid>/root`), so it only works on a running
+container: its changes live in a temporary layer that is deleted when it ends. An image is a full copy,
+not a stack of layers. `image load` treats the tar file as untrusted: libarchive's secure-extraction
+options, no absolute or `..` paths, no devices or hard links, setuid bits removed, and size limits.
+Loaded files are owned by root.

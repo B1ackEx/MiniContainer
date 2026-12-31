@@ -327,6 +327,76 @@ contains "$out" "must allow"
 report "profile without execve is rejected" $?
 rm -f /tmp/minic_bad_profile.txt rootfs/bin/probe /tmp/minic_probe
 
+rm -rf images
+cid=$(./minic run -d sh -c 'echo built > /tmp/marker; /bin/busybox sleep 60' 2>&1)
+sleep 2
+out=$(./minic commit "$cid" testimg 2>&1)
+contains "$out" "Committed"
+report "commit saves a running container as an image" $?
+./minic stop "$cid" > /dev/null 2>&1
+sleep 1
+./minic rm "$cid" > /dev/null 2>&1
+
+out=$(./minic run --image testimg cat /tmp/marker 2>&1)
+contains "$out" "built"
+report "a new container starts from the committed image" $?
+
+[ ! -e rootfs/tmp/marker ]
+report "committing does not change the base image" $?
+
+./minic image save testimg /tmp/minic_test.tar > /dev/null 2>&1
+[ -s /tmp/minic_test.tar ]
+report "image save writes a tar file" $?
+
+./minic image rm testimg > /dev/null 2>&1
+! ./minic image ls | grep -q testimg
+report "image rm removes an image" $?
+
+./minic image load /tmp/minic_test.tar testimg2 > /dev/null 2>&1
+out=$(./minic run --image testimg2 cat /tmp/marker 2>&1)
+contains "$out" "built"
+report "image load restores an image from a tar file" $?
+
+python3 - << 'PY'
+import tarfile, io
+t = tarfile.open('/tmp/minic_evil1.tar', 'w')
+i = tarfile.TarInfo('../minic_escape'); i.size = 1; t.addfile(i, io.BytesIO(b'x'))
+t.close()
+t = tarfile.open('/tmp/minic_evil2.tar', 'w')
+l = tarfile.TarInfo('x'); l.type = tarfile.SYMTYPE; l.linkname = '/tmp/minic_escape_dir'; t.addfile(l)
+f = tarfile.TarInfo('x/evil'); f.size = 1; t.addfile(f, io.BytesIO(b'x'))
+t.close()
+PY
+out=$(./minic image load /tmp/minic_evil1.tar evil1 2>&1)
+contains "$out" "unsafe" && [ ! -e images/minic_escape ] && [ ! -d images/evil1 ]
+report "load rejects an archive with ../ paths" $?
+
+mkdir -p /tmp/minic_escape_dir
+./minic image load /tmp/minic_evil2.tar evil2 > /dev/null 2>&1
+rc=$?
+[ $rc -ne 0 ] && [ ! -e /tmp/minic_escape_dir/evil ] && [ ! -d images/evil2 ]
+report "load refuses to write through a symlink" $?
+rm -rf /tmp/minic_escape_dir /tmp/minic_evil1.tar /tmp/minic_evil2.tar
+
+out=$(./minic image load /tmp/minic_test.tar ../x 2>&1)
+contains "$out" "invalid image name"
+report "bad image names are rejected" $?
+
+out=$(./minic run --image nosuchimage hostname 2>&1)
+contains "$out" "image not found"
+report "unknown image is reported" $?
+
+uid=$(./minic run -d --image testimg2 /bin/busybox sleep 30 2>&1)
+sleep 2
+out=$(./minic image rm testimg2 2>&1)
+contains "$out" "in use"
+report "an image in use cannot be removed" $?
+./minic stop "$uid" > /dev/null 2>&1
+sleep 1
+./minic rm "$uid" > /dev/null 2>&1
+./minic image rm testimg2 > /dev/null 2>&1
+rm -f /tmp/minic_test.tar
+
 echo
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

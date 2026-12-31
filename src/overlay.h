@@ -19,10 +19,11 @@ inline std::string workDir(const std::string& id)   { return stateDir(id) + "/wo
 inline std::string mergedDir(const std::string& id) { return stateDir(id) + "/merged"; }
 
 // Absolute path of the base image, or "" if it cannot be used
-inline std::string baseImage() {
+inline std::string baseImage(const std::string& image = "base") {
+    const std::string source = (image == "base") ? "rootfs" : "images/" + image;
     char buf[PATH_MAX];
-    if (!realpath("rootfs", buf)) {
-        std::cerr << "rootfs not found: run minic from the project folder\n";
+    if (!realpath(source.c_str(), buf)) {
+        std::cerr << "image not found: " << image << " (run from the project folder; see 'minic image ls')\n";
         return "";
     }
     std::string path = buf;
