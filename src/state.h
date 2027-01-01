@@ -17,7 +17,8 @@
 #include <vector>
 
 // Each container keeps a small folder of facts in /run/minic/<id>/
-const std::string STATE_DIR = "/run/minic";
+inline std::string STATE_DIR = "/run/minic";
+inline bool g_rootless = false;   // true when running as a normal user (user namespace, no sudo)
 const std::string CGROUP_ROOT = "/sys/fs/cgroup";
 
 inline std::string stateDir(const std::string& id)  { return STATE_DIR + "/" + id; }
@@ -138,11 +139,20 @@ inline int stopContainer(const std::string& id) {
         std::cerr << "container " << id << " is not running\n";
         return 1;
     }
-    std::ofstream killFile(cgroupDir(id) + "/cgroup.kill");
-    killFile << "1" << std::flush;
-    if (!killFile) {
-        std::cerr << "could not stop " << id << " (are you using sudo?)\n";
-        return 1;
+    if (g_rootless) {
+        // Killing a PID namespace's first process ends everything inside it
+        long child = std::atol(readText(stateDir(id) + "/child").c_str());
+        if (child <= 0 || kill(static_cast<pid_t>(child), SIGKILL) == -1) {
+            std::cerr << "could not stop " << id << ": " << std::strerror(errno) << "\n";
+            return 1;
+        }
+    } else {
+        std::ofstream killFile(cgroupDir(id) + "/cgroup.kill");
+        killFile << "1" << std::flush;
+        if (!killFile) {
+            std::cerr << "could not stop " << id << " (are you using sudo?)\n";
+            return 1;
+        }
     }
     for (int i = 0; i < 50 && statusOf(id) == "running"; ++i) usleep(100000);
     std::cout << "Stopped " << id << "\n";

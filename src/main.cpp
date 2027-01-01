@@ -1,4 +1,7 @@
 #include <cctype>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -64,6 +67,7 @@ static void printUsage(std::ostream& out) {
            "  sudo ./minic commit <id> <image>\n"
            "  sudo ./minic image ls | save <image> <file.tar> | load <file.tar> <image> | rm <image>\n"
            "  sudo ./minic rm <id>\n"
+           "Run without sudo to get a rootless container (user namespace, loopback network only).\n"
            "Options for run:\n"
            "  -d, --detach     run in the background and print the container ID\n"
            "  --net            private network with internet access (default: loopback only)\n"
@@ -350,6 +354,209 @@ static int runContainer(int argc, char* argv[]) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Rootless mode, used automatically when minic runs without sudo.
+// The container gets its own user namespace, in which "root" is really your own user,
+// so the other namespaces and the overlay mount are allowed without real root.
+// ---------------------------------------------------------------------------
+
+static bool enterRootlessMode() {
+    g_rootless = true;
+    const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+    std::string base = (runtime && *runtime) ? std::string(runtime) + "/minic"
+                                             : "/tmp/minic-" + std::to_string(getuid());
+    if (mkdir(base.c_str(), 0700) == -1 && errno != EEXIST) {
+        std::cerr << "cannot create " << base << ": " << std::strerror(errno) << "\n";
+        return false;
+    }
+    struct stat info;
+    if (lstat(base.c_str(), &info) == -1 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != getuid() || (info.st_mode & 077)) {
+        std::cerr << base << " must be a private folder owned by you\n";
+        return false;
+    }
+    STATE_DIR = base;
+    return true;
+}
+
+// A new network namespace starts with its loopback interface down
+static void bringUpLoopback() {
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock == -1) return;
+    struct ifreq request;
+    std::memset(&request, 0, sizeof request);
+    std::strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
+    if (ioctl(sock, SIOCGIFFLAGS, &request) == 0) {
+        request.ifr_flags |= IFF_UP;
+        ioctl(sock, SIOCSIFFLAGS, &request);
+    }
+    close(sock);
+}
+
+// Without root we cannot write cgroup files, but the user's systemd can create a limited
+// "scope" for us. Re-run ourselves inside one. Returns only if that is not possible.
+static void reexecWithLimits(const Options& opts, int argc, char* argv[]) {
+    if (std::getenv("MINIC_SCOPE")) return;   // already inside the scope
+    char self[PATH_MAX];
+    ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (length <= 0) return;
+    self[length] = '\0';
+
+    std::vector<std::string> launch = {
+        "systemd-run", "--user", "--scope", "--quiet",
+        "-p", "MemoryMax=" + opts.memory, "-p", "MemorySwapMax=0",
+        "-p", "CPUQuota=" + std::to_string(opts.cpuPercent) + "%",
+        "-p", "TasksMax=" + std::to_string(opts.pids),
+        "-p", "OOMPolicy=continue"};   // an out-of-memory kill must not take minic down with it
+    // Newer systemd-run rewrites $ in arguments, but the command must arrive as typed.
+    // Older versions do not know the option, so try again without it.
+    launch.push_back("--expand-environment=no");
+    std::vector<std::string> probe = launch;
+    probe.insert(probe.end(), {"--", "true"});
+    if (!runCommand(probe, true)) {
+        launch.pop_back();
+        probe = launch;
+        probe.insert(probe.end(), {"--", "true"});
+        if (!runCommand(probe, true)) return;   // no user systemd, or it cannot set these limits
+    }
+
+    launch.insert(launch.end(), {"--setenv=MINIC_SCOPE=1", "--", self});
+    for (int i = 1; i < argc; ++i) launch.push_back(argv[i]);
+    std::vector<char*> args;
+    for (std::string& a : launch) args.push_back(a.data());
+    args.push_back(nullptr);
+    execvp("systemd-run", args.data());
+}
+
+static void runRootlessChild(const Options& opts, const std::string& id, char* cmd[],
+                             const std::string& overlayOpts, uid_t uid, gid_t gid) {
+    // "root" inside = our own user outside (one ID is all an unprivileged user may map)
+    writeFile("/proc/self/setgroups", "deny");
+    writeFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1");
+    writeFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1");
+
+    check(sethostname(opts.hostname.c_str(), opts.hostname.size()), "sethostname");
+    bringUpLoopback();
+    check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
+
+    const std::string merged = mergedDir(id);
+    const std::string options = overlayOpts + ",userxattr";
+    check(mount("overlay", merged.c_str(), "overlay", 0, options.c_str()), "mount overlay");
+    // /proc must be mounted while the host's /proc is still visible: the kernel insists on that
+    check(mount("proc", (merged + "/proc").c_str(), "proc",
+                MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
+    check(chdir(merged.c_str()), "enter root");
+    check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
+    check(umount2(".", MNT_DETACH), "detach old root");
+    check(chdir("/"), "chdir");
+    check(setenv("PATH", "/bin", 1), "set PATH");
+    unsetenv("MINIC_SCOPE");
+    signal(SIGPIPE, SIG_DFL);
+    dropCapabilities();
+    applySyscallFilter();
+    execvp(cmd[0], cmd);
+    std::cerr << "exec failed: " << std::strerror(errno) << "\n";
+    _exit(127);
+}
+
+static int runRootless(int argc, char* argv[]) {
+    Options opts;
+    int cmdIndex = 0;
+    if (!parseArgs(argc, argv, opts, cmdIndex)) return 1;
+    if (opts.net) {
+        std::cerr << "--net needs root (sudo): a rootless container has a loopback interface only\n";
+        return 1;
+    }
+
+    reexecWithLimits(opts, argc, argv);   // replaces this process when it works
+    if (!std::getenv("MINIC_SCOPE"))
+        std::cerr << "note: limits are not enforced in rootless mode on this system "
+                     "(--memory, --cpu and --pids are ignored)\n";
+
+    std::string id = newId();
+    if (id.empty()) return 1;
+    const std::string dir = stateDir(id);
+    writeText(dir + "/command", joinArgs(argc, argv, cmdIndex));
+    writeText(dir + "/started", std::to_string(std::time(nullptr)));
+
+    std::string profilePath = resolveProfile(opts.seccomp);
+    if (profilePath == "!") {
+        deleteState(id);
+        return 1;
+    }
+    if (!profilePath.empty()) {
+        std::string problem;
+        if (!loadAllowList(profilePath, g_allowList, problem)) {
+            std::cerr << problem << "\n";
+            deleteState(id);
+            return 1;
+        }
+        g_useAllowList = true;
+    }
+    writeText(dir + "/seccomp", profilePath.empty() ? "default" : profilePath);
+    writeText(dir + "/image", opts.image);
+
+    const std::string base = baseImage(opts.image);
+    if (base.empty() || !makeLayers(id)) {
+        deleteState(id);
+        return 1;
+    }
+    const std::string overlayOpts = overlayOptions(id, base);
+
+    if (opts.detach) {
+        pid_t supervisor = fork();
+        if (supervisor == -1) {
+            std::cerr << "fork failed: " << std::strerror(errno) << "\n";
+            deleteState(id);
+            return 1;
+        }
+        if (supervisor > 0) {
+            writeText(dir + "/supervisor", std::to_string(supervisor));
+            std::cout << id << "\n";
+            return 0;
+        }
+        setsid();
+        int out = open((dir + "/output.log").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int in = open("/dev/null", O_RDONLY);
+        if (out == -1 || in == -1) _exit(1);
+        dup2(in, 0);
+        dup2(out, 1);
+        dup2(out, 2);
+        close(in);
+        close(out);
+    } else {
+        writeText(dir + "/supervisor", std::to_string(getpid()));
+    }
+
+    const uid_t uid = getuid();
+    const gid_t gid = getgid();
+    pid_t pid = syscall(SYS_clone,
+                        SIGCHLD | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET,
+                        nullptr, nullptr, nullptr, nullptr);
+    check(pid, "clone");
+    if (pid == 0) runRootlessChild(opts, id, argv + cmdIndex, overlayOpts, uid, gid);
+    writeText(dir + "/child", std::to_string(pid));
+
+    int status = 0;
+    check(waitpid(pid, &status, 0), "waitpid");
+    std::string result = "exited ?";
+    if (WIFEXITED(status)) {
+        std::cout << "Exit code: " << WEXITSTATUS(status) << "\n";
+        result = "exited " + std::to_string(WEXITSTATUS(status));
+    }
+    if (WIFSIGNALED(status)) {
+        std::cout << "Killed by signal " << WTERMSIG(status) << "\n";
+        result = "signal " + std::to_string(WTERMSIG(status));
+    }
+    writeText(dir + "/exit", result);
+    logRun(argc - (cmdIndex - 1), argv + (cmdIndex - 1), status);
+    // overlayfs makes a work folder with no permissions, which a normal user cannot delete
+    runCommand({"chmod", "-R", "u+rwX", workDir(id), upperDir(id)}, true);
+    removeLayers(id);
+    if (!opts.detach) deleteState(id);
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
     signal(SIGPIPE, SIG_IGN);   // writing to a closed pipe should give an error, not kill us
     if (argc < 2) {
@@ -357,7 +564,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     std::string action = argv[1];
-    if (action == "run") return runContainer(argc, argv);
+    if (geteuid() != 0 && (action == "exec" || action == "commit")) {
+        std::cerr << action << " needs root (sudo); rootless containers support run, ps, logs, stop and rm\n";
+        return 1;
+    }
+    if (geteuid() != 0 && (action == "run" || action == "ps" || action == "stop" ||
+                           action == "logs" || action == "rm")) {
+        if (!enterRootlessMode()) return 1;
+    }
+    if (action == "run") return g_rootless ? runRootless(argc, argv) : runContainer(argc, argv);
     if (action == "ps") return showContainers(argc > 2 && std::string(argv[2]) == "-a");
     if (action == "image") return imageCommand(argc, argv);
     if (action == "commit") {

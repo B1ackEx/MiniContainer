@@ -232,3 +232,16 @@ container: its changes live in a temporary layer that is deleted when it ends. A
 not a stack of layers. `image load` treats the tar file as untrusted: libarchive's secure-extraction
 options, no absolute or `..` paths, no devices or hard links, setuid bits removed, and size limits.
 Loaded files are owned by root.
+
+## Rootless mode
+Run `minic` without `sudo` and the container gets its own user namespace: "root" inside is your own
+user on the host, with all capabilities dropped and the seccomp filter applied.
+```bash
+./minic run sh -c 'id; hostname; ls /'
+bash tests/rootless_check.sh      # what this machine supports
+bash tests/rootless_tests.sh      # tests (run without sudo)
+```
+Supported: `run` (also `-d`), `ps`, `logs`, `stop`, `rm`, images, `--seccomp`. Needs root: `--net`, `exec`, `commit`.
+Limits (`--memory`, `--cpu`, `--pids`) are applied through a systemd user scope when the system allows it; otherwise
+`minic` says they are not enforced. State lives in `$XDG_RUNTIME_DIR/minic`. Without `newuidmap` only one user ID
+can be mapped, so files owned by other users appear as `nobody` inside.
