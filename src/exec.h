@@ -9,6 +9,7 @@
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "extras.h"
 #include "security.h"
 #include "state.h"
 #include "syscall_filter.h"
@@ -38,6 +39,8 @@ inline int execInContainer(const std::string& id, char* cmd[]) {
         g_useAllowList = true;
     }
 
+    const std::vector<std::string> env = loadEnv(id);   // same --env variables as the container
+
     // Open everything we need while we can still see the host's files.
     // O_CLOEXEC closes these descriptors when the new program starts, so it cannot keep them.
     const std::string proc = "/proc/" + std::to_string(target);
@@ -60,8 +63,7 @@ inline int execInContainer(const std::string& id, char* cmd[]) {
     }
 
     // Keep the terminal's TERM setting, but leave the rest of the host's environment behind
-    const char* termValue = std::getenv("TERM");
-    std::string term = termValue ? termValue : "xterm";
+    const std::string term = hostTerm();
 
     // Ctrl+C should reach the program inside, not kill this waiting parent
     signal(SIGINT, SIG_IGN);
@@ -87,10 +89,7 @@ inline int execInContainer(const std::string& id, char* cmd[]) {
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
-        clearenv();
-        setenv("PATH", "/bin", 1);
-        setenv("HOME", "/tmp", 1);
-        setenv("TERM", term.c_str(), 1);
+        setContainerEnv(term, env);
 
         dropPrivileges();          // same restrictions as the container's own program
         applySyscallFilter();

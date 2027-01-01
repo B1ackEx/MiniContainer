@@ -188,7 +188,7 @@ report "--net adds a virtual network interface" $?
 
 python3 -m http.server 8099 --directory tests --bind 0.0.0.0 > /dev/null 2>&1 &
 server=$!
-sleep 1
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null http://127.0.0.1:8099/ && break; sleep 1; done
 
 out=$(./minic run --net sh -c '/bin/busybox wget -T 3 -qO- http://$MINIC_GATEWAY:8099/run_tests.sh' 2>&1)
 contains "$out" "Runs the MiniContainer checks"
@@ -396,6 +396,78 @@ sleep 1
 ./minic rm "$uid" > /dev/null 2>&1
 ./minic image rm testimg2 > /dev/null 2>&1
 rm -f /tmp/minic_test.tar
+
+out=$(./minic run --env COLOR=blue sh -c 'echo color=$COLOR')
+contains "$out" "^color=blue$"
+report "--env sets a variable" $?
+
+out=$(MINIC_SECRET=hostvalue ./minic run sh -c 'echo secret=$MINIC_SECRET')
+contains "$out" "^secret=$"
+report "host variables do not leak in" $?
+
+out=$(./minic run --env 1BAD=x hostname 2>&1)
+contains "$out" "NAME=value"
+report "bad --env is rejected" $?
+
+vol=$(mktemp -d /tmp/minic_vol.XXXXXX)
+echo from-host > "$vol/file"
+chmod 777 "$vol"
+
+out=$(./minic run --volume "$vol:/data" cat /data/file 2>&1)
+contains "$out" "from-host"
+report "--volume shows a host folder" $?
+
+out=$(./minic run --volume "$vol:/data" sh -c 'echo x > /data/new' 2>&1)
+contains "$out" "Read-only" && [ ! -e "$vol/new" ]
+report "volume is read-only by default" $?
+
+./minic run --volume "$vol:/data:rw" sh -c 'echo written > /data/new' > /dev/null 2>&1
+contains "$(cat "$vol/new" 2>/dev/null)" "written"
+report "rw volume can be written" $?
+
+out=$(./minic run --volume "$vol:/../etc" hostname 2>&1)
+contains "$out" "bad folder"
+report "volume path with .. is rejected" $?
+
+rm -rf images/voltest rootfs/minic_link
+ln -s /tmp rootfs/minic_link
+out=$(./minic run --volume "$vol:/minic_link/x" hostname 2>&1)
+contains "$out" "could not mount volume" && [ ! -e /tmp/x ]
+report "volume through a symlink is refused" $?
+rm -f rootfs/minic_link
+
+vid=$(./minic run -d --env COLOR=red --volume "$vol:/data" /bin/busybox sleep 60 2>&1)
+sleep 2
+out=$(./minic exec "$vid" sh -c 'echo $COLOR; cat /data/file' 2>&1)
+contains "$out" "red" && contains "$out" "from-host"
+report "exec sees the same variables and volumes" $?
+
+./minic commit "$vid" voltest > /dev/null 2>&1
+[ -d images/voltest/data ] && [ ! -e images/voltest/data/file ]
+report "commit leaves volume files out of the image" $?
+./minic image rm voltest > /dev/null 2>&1
+
+out=$(./minic stats 2>&1)
+contains "$out" "MEM / LIMIT" && contains "$out" "$vid .*/ 100.0"
+report "stats shows usage and limits" $?
+./minic stop "$vid" > /dev/null 2>&1
+./minic rm "$vid" > /dev/null 2>&1
+rm -rf "$vol"
+
+gid=$(./minic run -d sh -c 'trap "echo goodbye; exit 0" TERM; while :; do /bin/busybox sleep 1; done' 2>&1)
+sleep 2
+./minic stop "$gid" > /dev/null 2>&1
+sleep 1
+contains "$(./minic logs "$gid" 2>&1)" "goodbye" && contains "$(./minic ps -a)" "$gid .*exited 0"
+report "stop lets a program shut down cleanly" $?
+./minic rm "$gid" > /dev/null 2>&1
+
+hid=$(./minic run -d sh -c 'trap "echo ignoring" TERM; while :; do /bin/busybox sleep 1; done' 2>&1)
+sleep 2
+out=$(./minic stop -t 2 "$hid" 2>&1)
+contains "$out" "killed"
+report "stop kills a program that does not exit in time" $?
+./minic rm "$hid" > /dev/null 2>&1
 
 echo
 echo "$passed passed, $failed failed"

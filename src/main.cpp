@@ -30,6 +30,7 @@
 #include "overlay.h"
 #include "exec.h"
 #include "image.h"
+#include "extras.h"
 
 // Settings the user can change with --options
 struct Options {
@@ -41,6 +42,8 @@ struct Options {
     bool net = false;
     std::string seccomp = "default";
     std::string image = "base";
+    std::vector<std::string> env;
+    std::vector<Volume> volumes;
 };
 
 static void check(long result, const char* what) {
@@ -62,7 +65,8 @@ static void printUsage(std::ostream& out) {
            "  sudo ./minic run [options] <command> [args...]\n"
            "  sudo ./minic ps [-a]\n"
            "  sudo ./minic logs <id>\n"
-           "  sudo ./minic stop <id>\n"
+           "  sudo ./minic stats [-w]\n"
+           "  sudo ./minic stop [-t seconds] <id>\n"
            "  sudo ./minic exec <id> [command]\n"
            "  sudo ./minic commit <id> <image>\n"
            "  sudo ./minic image ls | save <image> <file.tar> | load <file.tar> <image> | rm <image>\n"
@@ -76,7 +80,9 @@ static void printUsage(std::ostream& out) {
            "  --pids COUNT     maximum processes, 1-4096 (default 20)\n"
            "  --hostname NAME  hostname inside the container (default minicontainer)\n"
            "  --seccomp MODE   syscall filter: default (block-list), strict (allow-list) or a profile file\n"
-           "  --image NAME     start from a saved image (default: base, the rootfs folder)\n";
+           "  --image NAME     start from a saved image (default: base, the rootfs folder)\n"
+           "  --env NAME=VALUE set a variable inside the container (can be repeated)\n"
+           "  --volume H:C[:rw] show host folder H at C inside, read-only unless :rw (can be repeated)\n";
 }
 
 static bool validMemory(const std::string& s) {
@@ -140,6 +146,20 @@ static bool parseArgs(int argc, char* argv[], Options& opts, int& cmdIndex) {
             opts.hostname = value;
         } else if (flag == "--seccomp") {
             opts.seccomp = value;
+        } else if (flag == "--env") {
+            if (!validEnv(value)) {
+                std::cerr << "env must look like NAME=value\n";
+                return false;
+            }
+            opts.env.push_back(value);
+        } else if (flag == "--volume") {
+            Volume volume;
+            std::string problem;
+            if (!parseVolume(value, volume, problem)) {
+                std::cerr << problem << "\n";
+                return false;
+            }
+            opts.volumes.push_back(volume);
         } else if (flag == "--image") {
             if (value != "base" && !validImageName(value)) {
                 std::cerr << "image names may use letters, digits, - _ . (up to 40 characters)\n";
@@ -201,22 +221,25 @@ static void runChild(const Options& opts, const std::string& id, char* cmd[],
     if (got <= 0) _exit(1);                           // the parent could not set up the network
     std::istringstream words(reply);
     std::string gateway, ip;
-    if (words >> gateway >> ip) {                     // "none" gives only one word
-        setenv("MINIC_GATEWAY", gateway.c_str(), 1);
-        setenv("MINIC_IP", ip.c_str(), 1);
-    }
+    words >> gateway >> ip;                           // "none" gives only one word
+    const std::string term = hostTerm();
 
     check(sethostname(opts.hostname.c_str(), opts.hostname.size()), "sethostname");
     check(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr), "private mounts");
     // Stack this container's private layer on top of the read-only rootfs
     const std::string merged = mergedDir(id);
     check(mount("overlay", merged.c_str(), "overlay", 0, overlayOpts.c_str()), "mount overlay");
+    if (!mountVolumes(merged, opts.volumes)) _exit(1);
     check(chdir(merged.c_str()), "enter root");
     check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
     check(umount2(".", MNT_DETACH), "detach old root");
     check(chdir("/"), "chdir");
     check(mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
-    check(setenv("PATH", "/bin", 1), "set PATH");
+    setContainerEnv(term, opts.env);
+    if (!ip.empty()) {
+        setenv("MINIC_GATEWAY", gateway.c_str(), 1);
+        setenv("MINIC_IP", ip.c_str(), 1);
+    }
     signal(SIGPIPE, SIG_DFL);
     dropPrivileges();
     applySyscallFilter();
@@ -253,6 +276,7 @@ static int runContainer(int argc, char* argv[]) {
     }
     writeText(dir + "/seccomp", profilePath.empty() ? "default" : profilePath);
     writeText(dir + "/image", opts.image);
+    saveEnv(id, opts.env);
 
     // Filesystem layers: rootfs stays read-only underneath, changes go into a per-container layer
     const std::string base = baseImage(opts.image);
@@ -442,6 +466,7 @@ static void runRootlessChild(const Options& opts, const std::string& id, char* c
     const std::string merged = mergedDir(id);
     const std::string options = overlayOpts + ",userxattr";
     check(mount("overlay", merged.c_str(), "overlay", 0, options.c_str()), "mount overlay");
+    if (!mountVolumes(merged, opts.volumes)) _exit(1);
     // /proc must be mounted while the host's /proc is still visible: the kernel insists on that
     check(mount("proc", (merged + "/proc").c_str(), "proc",
                 MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr), "mount /proc");
@@ -449,8 +474,7 @@ static void runRootlessChild(const Options& opts, const std::string& id, char* c
     check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
     check(umount2(".", MNT_DETACH), "detach old root");
     check(chdir("/"), "chdir");
-    check(setenv("PATH", "/bin", 1), "set PATH");
-    unsetenv("MINIC_SCOPE");
+    setContainerEnv(hostTerm(), opts.env);
     signal(SIGPIPE, SIG_DFL);
     dropCapabilities();
     applySyscallFilter();
@@ -495,6 +519,7 @@ static int runRootless(int argc, char* argv[]) {
     }
     writeText(dir + "/seccomp", profilePath.empty() ? "default" : profilePath);
     writeText(dir + "/image", opts.image);
+    saveEnv(id, opts.env);
 
     const std::string base = baseImage(opts.image);
     if (base.empty() || !makeLayers(id)) {
@@ -527,6 +552,9 @@ static int runRootless(int argc, char* argv[]) {
     } else {
         writeText(dir + "/supervisor", std::to_string(getpid()));
     }
+
+    // "stats" and "ps" need to know which cgroup systemd put us in
+    if (std::getenv("MINIC_SCOPE")) writeText(dir + "/cgroup", ownCgroup());
 
     const uid_t uid = getuid();
     const gid_t gid = getgid();
@@ -569,11 +597,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (geteuid() != 0 && (action == "run" || action == "ps" || action == "stop" ||
+                           action == "stats" ||
                            action == "logs" || action == "rm")) {
         if (!enterRootlessMode()) return 1;
     }
     if (action == "run") return g_rootless ? runRootless(argc, argv) : runContainer(argc, argv);
     if (action == "ps") return showContainers(argc > 2 && std::string(argv[2]) == "-a");
+    if (action == "stats") return showStats(argc > 2 && std::string(argv[2]) == "-w");
+    if (action == "stop") {
+        int seconds = 10;
+        if (argc == 5 && std::string(argv[2]) == "-t" && parseInt(argv[3], 0, 600, seconds))
+            return stopContainer(argv[4], seconds);
+        if (argc == 3) return stopContainer(argv[2], seconds);
+        std::cerr << "Usage: ./minic stop [-t seconds] <id>\n";
+        return 1;
+    }
     if (action == "image") return imageCommand(argc, argv);
     if (action == "commit") {
         if (argc != 4) {
@@ -591,13 +629,12 @@ int main(int argc, char* argv[]) {
         char* shell[] = {defaultShell, nullptr};
         return execInContainer(argv[2], argc > 3 ? argv + 3 : shell);
     }
-    if (action == "stop" || action == "logs" || action == "rm") {
+    if (action == "logs" || action == "rm") {
         if (argc != 3) {
             std::cerr << "Usage: ./minic " << action << " <id>\n";
             return 1;
         }
         std::string id = argv[2];
-        if (action == "stop") return stopContainer(id);
         if (action == "logs") return showLogs(id);
         return removeContainer(id);
     }

@@ -101,6 +101,83 @@ inline bool checkId(const std::string& id) {
     return true;
 }
 
+// The cgroup this process is in, as a path under /sys/fs/cgroup
+inline std::string ownCgroup() {
+    std::ifstream file("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(file, line))
+        if (line.rfind("0::", 0) == 0) return CGROUP_ROOT + line.substr(3);
+    return "";
+}
+
+// Root containers have their own cgroup. Rootless ones are in a systemd scope (if any).
+inline std::string containerCgroup(const std::string& id) {
+    return g_rootless ? readText(stateDir(id) + "/cgroup") : cgroupDir(id);
+}
+
+inline unsigned long long cpuMicros(const std::string& cgroup) {
+    std::ifstream file(cgroup + "/cpu.stat");
+    std::string key;
+    unsigned long long value = 0;
+    while (file >> key >> value)
+        if (key == "usage_usec") return value;
+    return 0;
+}
+
+inline std::string mib(const std::string& bytes) {
+    if (bytes.empty()) return "-";
+    if (bytes == "max") return "max";
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.1f", std::atof(bytes.c_str()) / 1048576.0);
+    return buf;
+}
+
+// Live usage of the running containers, read straight from their cgroups.
+// CPU% is the CPU time used during half a second, as a share of one core.
+inline int showStats(bool watch) {
+    do {
+        std::vector<std::string> ids;
+        for (const std::string& id : listIds())
+            if (statusOf(id) == "running") ids.push_back(id);
+        std::vector<unsigned long long> before;
+        for (const std::string& id : ids) before.push_back(cpuMicros(containerCgroup(id)));
+        usleep(500000);
+
+        if (watch) std::printf("\033[H\033[2J");   // clear the screen
+        std::printf("%-8s %-7s %-18s %-9s %s\n", "ID", "CPU%", "MEM / LIMIT (MiB)", "PIDS", "COMMAND");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const std::string cgroup = containerCgroup(ids[i]);
+            std::string cpu = "-", memory = "-", pids = "-";
+            if (!cgroup.empty() && !readText(cgroup + "/memory.current").empty()) {
+                unsigned long long after = cpuMicros(cgroup);
+                char buf[32];
+                std::snprintf(buf, sizeof buf, "%.1f",
+                              after > before[i] ? (after - before[i]) / 5000.0 : 0.0);
+                cpu = buf;
+                memory = mib(readText(cgroup + "/memory.current")) + " / " +
+                         mib(readText(cgroup + "/memory.max"));
+                pids = readText(cgroup + "/pids.current") + "/" + readText(cgroup + "/pids.max");
+            }
+            std::printf("%-8s %-7s %-18s %-9s %s\n", ids[i].c_str(), cpu.c_str(), memory.c_str(),
+                        pids.c_str(), readText(stateDir(ids[i]) + "/command").c_str());
+        }
+        std::fflush(stdout);
+        if (watch) sleep(1);
+    } while (watch);
+    return 0;
+}
+
+// Has the program asked to be told about SIGTERM? The first process of a container ignores
+// signals it has no handler for, so without one there is nothing to wait for.
+inline bool handlesTerm(long pid) {
+    std::ifstream file("/proc/" + std::to_string(pid) + "/status");
+    std::string line;
+    while (std::getline(file, line))
+        if (line.rfind("SigCgt:", 0) == 0)
+            return (std::strtoull(line.c_str() + 7, nullptr, 16) >> (SIGTERM - 1)) & 1;
+    return false;
+}
+
 inline int showContainers(bool all) {
     std::printf("%-8s %-8s %-12s %-9s %-8s %-19s %s\n",
                 "ID", "PID", "STATUS", "MEM(MiB)", "CPU(s)", "STARTED", "COMMAND");
@@ -110,12 +187,12 @@ inline int showContainers(bool all) {
 
         char buf[32];
         std::string mem = "-", cpu = "-";
-        std::string memText = readText(cgroupDir(id) + "/memory.current");
+        std::string memText = readText(containerCgroup(id) + "/memory.current");
         if (!memText.empty()) {
             std::snprintf(buf, sizeof buf, "%.1f", std::atof(memText.c_str()) / 1048576.0);
             mem = buf;
         }
-        std::string cpuText = readText(cgroupDir(id) + "/cpu.stat");  // first line: usage_usec N
+        std::string cpuText = readText(containerCgroup(id) + "/cpu.stat");  // first line: usage_usec N
         if (cpuText.rfind("usage_usec ", 0) == 0) {
             std::snprintf(buf, sizeof buf, "%.2f", std::atof(cpuText.c_str() + 11) / 1000000.0);
             cpu = buf;
@@ -132,16 +209,35 @@ inline int showContainers(bool all) {
     return 0;
 }
 
-// Kills every process in the container's cgroup at once
-inline int stopContainer(const std::string& id) {
+// Asks the program to finish (SIGTERM). If it is still running after the timeout, or it
+// cannot react to SIGTERM at all, every process in the container is killed.
+inline int stopContainer(const std::string& id, int seconds) {
     if (!checkId(id)) return 1;
     if (statusOf(id) != "running") {
         std::cerr << "container " << id << " is not running\n";
         return 1;
     }
+    const long child = std::atol(readText(stateDir(id) + "/child").c_str());
+
+    if (seconds > 0 && child > 0 && handlesTerm(child)) {
+        // Signal the other processes too, so that a shell waiting for one can react
+        if (!g_rootless) {
+            std::ifstream procs(cgroupDir(id) + "/cgroup.procs");
+            long pid;
+            while (procs >> pid)
+                if (pid > 1 && pid != child) kill(static_cast<pid_t>(pid), SIGTERM);
+        }
+        if (kill(static_cast<pid_t>(child), SIGTERM) == 0) {
+            for (int i = 0; i < seconds * 10 && statusOf(id) == "running"; ++i) usleep(100000);
+            if (statusOf(id) != "running") {
+                std::cout << "Stopped " << id << "\n";
+                return 0;
+            }
+        }
+    }
+
     if (g_rootless) {
         // Killing a PID namespace's first process ends everything inside it
-        long child = std::atol(readText(stateDir(id) + "/child").c_str());
         if (child <= 0 || kill(static_cast<pid_t>(child), SIGKILL) == -1) {
             std::cerr << "could not stop " << id << ": " << std::strerror(errno) << "\n";
             return 1;
@@ -155,7 +251,7 @@ inline int stopContainer(const std::string& id) {
         }
     }
     for (int i = 0; i < 50 && statusOf(id) == "running"; ++i) usleep(100000);
-    std::cout << "Stopped " << id << "\n";
+    std::cout << "Stopped " << id << " (killed)\n";
     return 0;
 }
 

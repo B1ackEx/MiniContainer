@@ -103,6 +103,33 @@ out=$(./minic run --pids 10 sh -c 'i=0; while [ $i -lt 40 ]; do /bin/busybox sle
 if contains "$out" "not enforced"; then skip "process limit" "limits are not available here"
 else contains "$out" "can't fork"; report "process limit stops a fork bomb" $?; fi
 
+out=$(./minic run --env COLOR=blue sh -c 'echo color=$COLOR home=$HOME' 2>&1)
+contains "$out" "^color=blue home=/tmp$"
+report "--env works and the host environment stays out" $?
+
+vol=$(mktemp -d /tmp/minic_vol.XXXXXX)
+echo from-host > "$vol/file"
+
+out=$(./minic run --volume "$vol:/data" sh -c 'cat /data/file; echo x > /data/new' 2>&1)
+contains "$out" "from-host" && contains "$out" "Read-only" && [ ! -e "$vol/new" ]
+report "--volume is read-only by default" $?
+
+./minic run --volume "$vol:/data:rw" sh -c 'echo written > /data/new' > /dev/null 2>&1
+contains "$(cat "$vol/new" 2>/dev/null)" "written"
+report "rw volume can be written" $?
+rm -rf "$vol"
+
+gid=$(./minic run -d sh -c 'trap "echo goodbye; exit 0" TERM; while :; do /bin/busybox sleep 1; done' 2>/dev/null)
+sleep 2
+out=$(./minic stats 2>&1)
+contains "$out" "$gid"
+report "stats lists the container" $?
+./minic stop "$gid" > /dev/null 2>&1
+sleep 1
+contains "$(./minic logs "$gid" 2>&1)" "goodbye"
+report "stop lets a program shut down cleanly" $?
+./minic rm "$gid" > /dev/null 2>&1
+
 echo
 echo "$passed passed, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]
