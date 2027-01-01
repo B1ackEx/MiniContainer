@@ -2,3 +2,4 @@ minic
 rootfs/
 minic.log
 images/
+__pycache__/

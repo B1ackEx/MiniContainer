@@ -1,247 +1,156 @@
+<div align="center">
+
 # MiniContainer
 
-[![CI](https://github.com/b1ackex/MiniContainer/actions/workflows/ci.yml/badge.svg)](https://github.com/b1ackex/MiniContainer/actions/workflows/ci.yml)
+### I wanted to know what Docker actually does, so I wrote a small one in C++.
 
-A small container runtime for Linux, written in C++ from scratch. It runs a command in an isolated
-environment using kernel features directly, without Docker or any other container tool.
+[![CI](https://github.com/B1ackEx/MiniContainer/actions/workflows/ci.yml/badge.svg)](https://github.com/B1ackEx/MiniContainer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/B1ackEx/MiniContainer?style=flat)](https://github.com/B1ackEx/MiniContainer/releases)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black)
+[![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-I built it for my Operating Systems course to understand how containers actually work.
+<img src="docs/demo.gif" alt="MiniContainer running in a terminal" width="800">
+
+</div>
+
+## The idea in one picture
+
+A container is not a small virtual machine. It is a normal Linux process with a few walls around it.
+This project puts up each wall by hand.
+
+<div align="center"><img src="docs/layers.svg" alt="The layers around a container" width="760"></div>
 
 ## Why I built this
+
 I'm a 5th-semester CS and cybersecurity student. In class I kept hearing that a container is just a
 process with limits, and I wanted to see that for myself instead of treating Docker as a black box.
 So I built a small runtime from the kernel features up.
 
-## What it does
-| Feature | How |
-|---|---|
-| Runs a command and reports how it ended | `clone`, `execvp`, `waitpid` |
-| Own hostname, process IDs and mounts | UTS, PID and mount namespaces |
-| Own root filesystem | `pivot_root` |
-| Layered filesystem, base image never modified | overlayfs (copy-on-write) |
-| Memory, CPU and process limits | cgroups v2 |
-| Own network, optional internet through the host | network namespace, veth pair, NAT |
-| Runs as an unprivileged user inside | capabilities dropped, uid 1000, `no_new_privs` |
-| Blocks risky system calls | seccomp filter |
-| Several containers at once, in the background | container IDs, `ps`, `logs`, `stop`, `rm` |
-| Live view of containers | Python dashboard |
+## Try it
 
-## How it works
-```mermaid
-flowchart TD
-    A["minic run"] --> B["Create ID and state folder"]
-    B --> C["Make overlay layers"]
-    C --> D["Create cgroup with limits"]
-    D --> E["clone with a new PID namespace"]
-    E --> F["Child: new UTS, mount and network namespaces"]
-    E --> G["Parent: set up veth and NAT if --net"]
-    F --> H["Mount overlay and pivot_root"]
-    H --> I["Drop capabilities, switch to uid 1000, apply seccomp"]
-    I --> J["exec the command"]
-    J --> K["Parent waits, cleans up and writes the log"]
-```
-
-## Requirements
-- Linux on x86_64 with cgroups v2 and overlayfs (developed on Kali Linux in a VM)
-- Root access (`sudo`)
-- `g++` with C++20, `busybox`, `iptables`, `iproute2`, `util-linux` (for `nsenter`), `python3`
-
-## Quick start
 ```bash
-sudo apt install build-essential libarchive-dev busybox iptables python3
-git clone https://github.com/b1ackex/MiniContainer.git
-cd MiniContainer
+sudo apt install build-essential libarchive-dev busybox iptables python3 curl
+git clone https://github.com/B1ackEx/MiniContainer.git && cd MiniContainer
 bash scripts/make_rootfs.sh
 make
 sudo ./minic run sh
 ```
-Always run `minic` from the project folder, because it looks for `./rootfs`.
 
-## Usage
+Needs x86_64 Linux with cgroups v2 and overlayfs. I use Kali in a VM. Run it from the project folder.
+
 ```bash
-sudo ./minic run [options] <command>      # run in the foreground
-sudo ./minic run -d [options] <command>   # run in the background, prints an ID
-sudo ./minic ps [-a]                      # list containers (-a includes finished ones)
-sudo ./minic logs <id>                    # output of a background container
-sudo ./minic exec <id> [command]          # run a command (default: sh) inside a running container
-sudo ./minic stop <id>                    # stop a container (immediate kill)
-sudo ./minic rm <id>                      # delete a finished container's record
+sudo ./minic run --net sh                                   # with internet
+sudo ./minic run --volume "$PWD/docs:/data" sh              # share a folder, read-only
+sudo ./minic run --env NAME=world sh -c 'echo hello $NAME'  # pass a variable
+./minic run sh                                              # no sudo at all
 ```
 
-| Option | Meaning | Default |
-|---|---|---|
-| `-d`, `--detach` | run in the background | off |
-| `--net` | private network with internet access through the host | loopback only |
-| `--memory SIZE` | memory limit, e.g. `100M`, `1G` | `100M` |
-| `--cpu PERCENT` | CPU limit, 1 to 100 | `50` |
-| `--pids COUNT` | maximum number of processes | `20` |
-| `--hostname NAME` | hostname inside the container | `minicontainer` |
+## Speed
 
-## Examples
-```bash
-# Isolation
-sudo ./minic run hostname                  # minicontainer
-sudo ./minic run sh -c 'echo $$'           # 1
-sudo ./minic run ps aux                    # only the container's own processes
-sudo ./minic run ls /                      # only the base image's files
+<div align="center"><img src="docs/speed.svg" alt="minic compared with Docker" width="760"></div>
 
-# Limits
-sudo ./minic run --memory 20M sh -c 'x=a; while true; do x=$x$x; done'   # killed by signal 9
+Docker does far more than this, and that costs time and memory. The full method is in
+[docs/benchmarks.md](docs/benchmarks.md).
 
-# Network
-sudo ./minic run cat /proc/net/dev         # only lo
-sudo ./minic run --net sh -c 'echo $MINIC_IP; /bin/busybox wget -T 5 -qO- http://example.com'
+## Break out of it (please try)
 
-# Several containers
-sudo ./minic run -d --hostname web /bin/busybox sleep 300
-sudo ./minic ps
-```
+The escape lab runs 16 attacks from inside a container, such as reading the host's passwords,
+killing a host process, a fork bomb and a memory bomb, then shows what stopped each one.
 
-## Tests
-```bash
-sudo bash tests/run_tests.sh
-```
-41 checks covering isolation, limits, security, networking, layers and the lifecycle commands.
-It takes a few minutes. If a run is interrupted and leaves network rules behind, clear them with
-`sudo bash tests/cleanup_network.sh`.
-
-## Dashboard
-A small script (Python standard library only) showing memory, CPU and process counts per container.
-```bash
-python3 dashboard/dashboard.py          # refreshes every 2 seconds
-python3 dashboard/dashboard.py --once   # print once and exit
-```
-
-## Project layout
-```
-src/main.cpp            command line, container lifecycle
-src/state.h             container IDs, state files, ps / stop / rm / logs
-src/network.h           network namespace, veth pair, NAT
-src/overlay.h           overlayfs layers
-src/security.h          dropping capabilities, switching user
-src/syscall_filter.h    seccomp filter
-src/logger.h            run log (minic.log)
-tests/                  test script and network cleanup script
-dashboard/dashboard.py  live view
-scripts/make_rootfs.sh  builds the base image
-```
-
-## Operating Systems concepts
-| Concept | Where it shows up |
-|---|---|
-| Processes, parent and child, process states | `clone`, `execvp`, `waitpid`, exit codes and signals |
-| System calls, user mode and kernel mode | `unshare`, `mount`, `pivot_root`, `prctl`, `setuid` |
-| Process isolation | PID, UTS, mount and network namespaces |
-| File systems and permissions | `pivot_root`, overlayfs, root-owned base image, uid 1000 |
-| Memory management | cgroup memory limit, the OOM killer (signal 9) |
-| CPU scheduling and resource allocation | cgroup CPU quota and throttling, process limit |
-| Operating system security | capabilities, `no_new_privs`, seccomp, dropping root |
-| Virtualization (OS-level) | everything above combined |
-
-## Problems I ran into
-- `busybox-static` would not install on my VM, so I copied the shared libraries that busybox needs into the base image by hand.
-- Network cleanup worked while a container was running but failed after it ended. After
-  `unshare(CLONE_NEWPID)` the calling process can no longer start new programs once the new
-  namespace's first process is gone. I fixed it by creating the container with `clone()`, so only the
-  child enters the new namespace. The test suite caught it.
-
-## Limitations
-- This is a learning project, not a secure sandbox. Do not run untrusted programs in it.
-- x86_64 only (the seccomp filter checks the architecture), and cgroups v2 is required.
-- The seccomp filter blocks a short list of calls and allows the rest. The tests check that the
-  filter is active, not every blocked call.
-- Networking is IPv4 only. `--net` turns on IP forwarding on the host and does not turn it off again.
-  A `--net` container can also reach services listening on the host through the gateway address.
-- There is one base image. Changes inside a container are discarded when it ends, and there is no way
-  to build or save images.
-- Each container's changes live in RAM (`/run` is tmpfs), so they count against its memory limit.
-- `stop` is an immediate kill with no graceful shutdown.
-- Container records live in `/run/minic` and disappear on reboot. If `minic` itself is killed with
-  `kill -9`, remove leftovers with `sudo ./minic rm <id>` and `tests/cleanup_network.sh`.
-
-## Escape lab
 ```bash
 sudo bash tests/escape_lab.sh
 ```
-Runs 16 attacks from inside a container (reading host files, walking out of the root, killing host
-processes, mounting, ptrace, becoming root, memory and fork bombs, reaching the host network) and
-shows which mechanism stopped each one.
 
-## Building and releases
-```bash
-make            # build ./minic
-make test       # run the test suite (needs sudo)
-./minic --version
-```
-Pre-built packages (the program, scripts, tests and dashboard) are attached to each
-[release](https://github.com/b1ackex/MiniContainer/releases) together with a SHA-256 checksum.
-Pushing a tag such as `v1.1.0` builds and publishes a release automatically.
+Still, this is a learning project and **not a secure sandbox**. Don't run untrusted code in it.
 
-## Running commands in a container
-```bash
-sudo ./minic run -d --hostname web /bin/busybox sleep 300
-sudo ./minic exec <id> sh        # interactive shell inside it
-sudo ./minic exec <id> ps
-```
-`exec` joins the container's namespaces (with `setns`) and its cgroup, so its limits apply, and the
-new process gets the same restrictions as the container's own program: unprivileged user, no
-capabilities and the seccomp filter. It returns the command's exit code.
+## What happens on `run`
 
-## Seccomp profiles
-By default a short block-list of dangerous system calls is refused (mount, ptrace, reboot and a few more).
-`--seccomp strict` switches to an allow-list: only the calls in `profiles/strict.txt` are permitted and
-everything else returns `Operation not permitted`.
-```bash
-sudo ./minic run --seccomp strict sh -c 'ls /; id'
-sudo ./minic run --seccomp my_profile.txt <command>     # your own profile, one syscall name per line
-bash scripts/trace_syscalls.sh ls /                     # which calls does a command use? (needs strace)
+```mermaid
+sequenceDiagram
+    participant You
+    participant minic
+    participant Kernel
+    participant Box as Container
+    You->>minic: minic run sh
+    minic->>Kernel: make overlay layers and a cgroup
+    minic->>Kernel: clone() with a new PID namespace
+    Kernel-->>Box: PID 1 is born
+    Box->>Kernel: new hostname, mounts and network
+    Box->>Kernel: mount, pivot_root, drop privileges, seccomp
+    Box->>Box: exec sh
+    Box-->>minic: exit code
+    minic->>Kernel: clean everything up
 ```
-`exec` applies the same profile as the container it joins. The system call table in
-`src/syscall_table.h` is generated by `scripts/gen_syscall_table.py` (x86_64 only).
 
-## Benchmarks
-```bash
-sudo bash scripts/benchmark.sh      # writes docs/benchmarks.md (compares with Docker if it is installed)
-```
-See [docs/benchmarks.md](docs/benchmarks.md) for startup time, memory overhead, image size, CPU cost and a
-side-by-side isolation check against Docker's defaults.
+## All the commands
 
-## Web dashboard
-A browser view of the same data with live charts, a log viewer and a Stop button (FastAPI).
-```bash
-sudo apt install python3-fastapi python3-uvicorn
-sudo python3 dashboard/web.py          # open http://127.0.0.1:8765  (without sudo it is read-only)
-```
-It listens on localhost only. Every request's `Host` header is checked (against DNS rebinding),
-stopping a container needs a random per-run token (against cross-site requests), and container IDs
-are validated before they are used in a path.
+<details>
+<summary><b>Commands</b></summary>
 
-## Images
-`base` is the `rootfs` folder. Other images live in `images/` (not committed to git).
-```bash
-sudo ./minic run -d sh -c 'echo built > /tmp/marker; /bin/busybox sleep 300'
-sudo ./minic commit <id> myimage                 # save the running container's state as an image
-sudo ./minic run --image myimage cat /tmp/marker # start a new container from it
-sudo ./minic image ls
-sudo ./minic image save myimage myimage.tar      # export; share the tar file
-sudo ./minic image load myimage.tar copy         # import
-sudo ./minic image rm copy
-```
-`commit` copies the container's root as it sees it (`/proc/<pid>/root`), so it only works on a running
-container: its changes live in a temporary layer that is deleted when it ends. An image is a full copy,
-not a stack of layers. `image load` treats the tar file as untrusted: libarchive's secure-extraction
-options, no absolute or `..` paths, no devices or hard links, setuid bits removed, and size limits.
-Loaded files are owned by root.
+| Command | What it does |
+|---|---|
+| `run [options] <command>` | start a container |
+| `ps [-a]` | list containers |
+| `stats [-w]` | CPU, memory and processes, `-w` keeps refreshing |
+| `logs <id>` | output of a background container |
+| `exec <id> [command]` | run something inside a running container |
+| `stop [-t seconds] <id>` | ask it to exit, kill it if it does not |
+| `rm <id>` | delete a finished container |
+| `commit <id> <image>` | save a running container as an image |
+| `image ls \| save \| load \| rm` | manage images |
 
-## Rootless mode
-Run `minic` without `sudo` and the container gets its own user namespace: "root" inside is your own
-user on the host, with all capabilities dropped and the seccomp filter applied.
+</details>
+
+<details>
+<summary><b>Options for run</b></summary>
+
+| Option | Meaning | Default |
+|---|---|---|
+| `-d` | run in the background | off |
+| `--net` | internet through the host | loopback only |
+| `--memory 100M` | memory limit | `100M` |
+| `--cpu 50` | CPU percent | `50` |
+| `--pids 20` | maximum processes | `20` |
+| `--hostname NAME` | name inside | `minicontainer` |
+| `--env NAME=VALUE` | set a variable | none |
+| `--volume HOST:INSIDE[:rw]` | share a folder | read-only |
+| `--image NAME` | start from a saved image | `base` |
+| `--seccomp strict` | allow only the calls in `profiles/strict.txt` | block-list |
+
+</details>
+
+<details>
+<summary><b>Dashboards and tests</b></summary>
+
 ```bash
-./minic run sh -c 'id; hostname; ls /'
-bash tests/rootless_check.sh      # what this machine supports
-bash tests/rootless_tests.sh      # tests (run without sudo)
+python3 dashboard/dashboard.py     # terminal
+sudo python3 dashboard/web.py      # http://127.0.0.1:8765, needs python3-fastapi and python3-uvicorn
+
+sudo bash tests/run_tests.sh       # 83 checks
+bash tests/rootless_tests.sh       # 27 checks, no sudo
 ```
-Supported: `run` (also `-d`), `ps`, `logs`, `stop`, `rm`, images, `--seccomp`. Needs root: `--net`, `exec`, `commit`.
-Limits (`--memory`, `--cpu`, `--pids`) are applied through a systemd user scope when the system allows it; otherwise
-`minic` says they are not enforced. State lives in `$XDG_RUNTIME_DIR/minic`. Without `newuidmap` only one user ID
-can be mapped, so files owned by other users appear as `nobody` inside.
+
+</details>
+
+## Things that broke along the way
+
+- Network rules stayed behind after a container ended. With `unshare(CLONE_NEWPID)` the parent could
+  no longer start `iptables`, so I moved to `clone()`.
+- `stop` would wait for programs that could never hear it. PID 1 ignores signals it has no handler
+  for, so `minic` now checks first.
+- In rootless mode `$$` turned into `$`. `systemd-run` was rewriting my commands.
+
+## Limits I know about
+
+- x86_64 and IPv4 only.
+- Rootless mode has one user ID, loopback networking, no `exec` or `commit`, and needs systemd for limits.
+- Images are full copies, not shared layers.
+- A container's changes live in RAM and disappear with it.
+- A `:rw` volume really can change your files.
+- `--net` leaves IP forwarding on, and the container can reach services on the host.
+- I wrote the strict seccomp profile by hand.
+
+---
+
+<div align="center">MIT licensed. Built on a Kali VM, one kernel feature at a time.</div>
