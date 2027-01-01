@@ -23,7 +23,7 @@ This project puts up each wall by hand.
 
 ## Why I built this
 
-I'm a 5th-semester CS and cybersecurity student. In class I kept hearing that a container is just a
+I'm a 5th-semester Cybersecurity student. In class I kept hearing that a container is just a
 process with limits, and I wanted to see that for myself instead of treating Docker as a black box.
 So I built a small runtime from the kernel features up.
 
@@ -53,7 +53,7 @@ sudo ./minic run --env NAME=world sh -c 'echo hello $NAME'  # pass a variable
 Docker does far more than this, and that costs time and memory. The full method is in
 [docs/benchmarks.md](docs/benchmarks.md).
 
-## Break out of it (please try)
+## Break out of it (Must Try)
 
 The escape lab runs 16 attacks from inside a container, such as reading the host's passwords,
 killing a host process, a fork bomb and a memory bomb, then shows what stopped each one.
